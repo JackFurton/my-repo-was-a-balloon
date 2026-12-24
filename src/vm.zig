@@ -11,7 +11,9 @@ const virtio_mmio = @import("virtio/mmio.zig");
 const virtio_balloon = @import("virtio/balloon.zig");
 const virtio_blk = @import("virtio/blk.zig");
 const virtio_rng = @import("virtio/rng.zig");
+const virtio_net = @import("virtio/net.zig");
 const control_mod = @import("control.zig");
+const snapshot_mod = @import("snapshot.zig");
 
 pub const BALLOON_MMIO_ADDR: u64 = virtio_mmio.MMIO_BASE_ADDR;
 pub const BALLOON_IRQ: u32 = 5;
@@ -19,6 +21,8 @@ pub const BLK_MMIO_ADDR: u64 = virtio_mmio.MMIO_BASE_ADDR + virtio_mmio.MMIO_STR
 pub const BLK_IRQ: u32 = 6;
 pub const RNG_MMIO_ADDR: u64 = virtio_mmio.MMIO_BASE_ADDR + 2 * virtio_mmio.MMIO_STRIDE;
 pub const RNG_IRQ: u32 = 7;
+pub const NET_MMIO_ADDR: u64 = virtio_mmio.MMIO_BASE_ADDR + 3 * virtio_mmio.MMIO_STRIDE;
+pub const NET_IRQ: u32 = 8;
 
 const PAGES_PER_MIB: u32 = (1024 * 1024) / 4096;
 
@@ -75,6 +79,8 @@ pub const MicroVm = struct {
     blk_mmio: virtio_mmio.MmioTransport(virtio_blk.BlkDevice) = undefined,
     rng: virtio_rng.RngDevice = .{},
     rng_mmio: virtio_mmio.MmioTransport(virtio_rng.RngDevice) = undefined,
+    net: virtio_net.NetDevice = .{},
+    net_mmio: virtio_mmio.MmioTransport(virtio_net.NetDevice) = undefined,
     disk_fd: ?linux.fd_t = null,
     control: ?control_mod.ControlServer = null,
     quit_requested: bool = false,
@@ -137,7 +143,38 @@ pub const MicroVm = struct {
             RNG_MMIO_ADDR,
             RNG_IRQ,
         );
+        self.net_mmio = virtio_mmio.MmioTransport(virtio_net.NetDevice).init(
+            &self.net,
+            NET_MMIO_ADDR,
+            NET_IRQ,
+        );
         return self;
+    }
+
+    pub fn attachTap(self: *MicroVm, ifname: []const u8) virtio_net.TapError!void {
+        const fd = try virtio_net.openTap(ifname);
+        self.net.tap_fd = fd;
+    }
+
+    pub fn saveSnapshot(self: *MicroVm, path: []const u8) (kvm.KvmError || snapshot_mod.SnapshotError)!void {
+        const regs = try self.vcpu.getRegs();
+        const sregs = try self.vcpu.getSregs();
+        try snapshot_mod.save(path, .{
+            .regs = regs,
+            .sregs = sregs,
+            .mem_size = self.mem.bytes.len,
+            .balloon_num_pages = self.balloon.num_pages,
+            .balloon_actual = self.balloon.actual,
+        }, self.mem.bytes);
+    }
+
+    pub fn resumeSnapshot(self: *MicroVm, path: []const u8) (kvm.KvmError || snapshot_mod.SnapshotError)!RunStats {
+        const meta = try snapshot_mod.load(path, self.mem.bytes);
+        self.balloon.num_pages = meta.balloon_num_pages;
+        self.balloon.actual = meta.balloon_actual;
+        try self.vcpu.setSregs(meta.sregs);
+        try self.vcpu.setRegs(meta.regs);
+        return self.runLoop();
     }
 
     pub fn attachDisk(self: *MicroVm, path: []const u8, read_only: bool) !void {
@@ -182,6 +219,8 @@ pub const MicroVm = struct {
                     .blk_bytes_read = self.blk.bytes_read,
                     .blk_bytes_written = self.blk.bytes_written,
                     .rng_bytes = self.rng.bytes_served,
+                    .net_rx_packets = self.net.rx_packets,
+                    .net_tx_packets = self.net.tx_packets,
                     .serial_tx = self.serial.bytes_written,
                     .serial_rx = self.serial.bytes_read,
                 }) catch "";
@@ -206,6 +245,12 @@ pub const MicroVm = struct {
                 self.pulseIrq(BALLOON_IRQ, true);
                 return std.fmt.bufPrint(reply_buf, "{{\"ok\":true,\"balloon_target_pages\":{d}}}\n", .{self.balloon.num_pages}) catch "";
             },
+            .snapshot => |path| {
+                self.saveSnapshot(path) catch |err| {
+                    return std.fmt.bufPrint(reply_buf, "{{\"ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)}) catch "";
+                };
+                return std.fmt.bufPrint(reply_buf, "{{\"ok\":true,\"snapshot\":\"{s}\"}}\n", .{path}) catch "";
+            },
             .quit => {
                 self.quit_requested = true;
                 return "{\"ok\":true,\"quitting\":true}\n";
@@ -220,6 +265,7 @@ pub const MicroVm = struct {
 
     pub fn deinit(self: *MicroVm) void {
         if (self.control) |*ctrl| ctrl.close();
+        if (self.net.tap_fd) |fd| _ = linux.close(fd);
         if (self.disk_fd) |fd| _ = linux.close(fd);
         self.vcpu.close();
         self.mem.deinit();
@@ -345,6 +391,13 @@ pub const MicroVm = struct {
             if ((iter & 0xFF) == 0) {
                 if (self.interactive_serial) self.pollHostStdin();
                 if (self.control) |*ctrl| ctrl.pollOnce(self);
+                if (self.net.tap_fd != null or self.net.lb_len > 0) {
+                    self.net_mmio.device = &self.net;
+                    if (self.net.drainRx(&self.net_mmio.queues[virtio_net.NetDevice.QUEUE_RX], self.mem.bytes)) {
+                        self.net_mmio.interrupt_status |= virtio_mmio.INT_VRING;
+                        self.pulseIrq(NET_IRQ, true);
+                    }
+                }
                 if (self.quit_requested) {
                     const final_regs = try self.vcpu.getRegs();
                     stats.serial_bytes = self.serial.bytes_written;
@@ -390,6 +443,7 @@ pub const MicroVm = struct {
                     self.balloon_mmio.device = &self.balloon;
                     self.blk_mmio.device = &self.blk;
                     self.rng_mmio.device = &self.rng;
+                    self.net_mmio.device = &self.net;
 
                     if (self.balloon_mmio.ownsAddr(mmio.phys_addr)) {
                         if (mmio.is_write != 0) {
@@ -412,6 +466,13 @@ pub const MicroVm = struct {
                             self.rng_mmio.read(mmio.phys_addr, slice);
                         }
                         self.pulseIrq(RNG_IRQ, self.rng_mmio.irqPending());
+                    } else if (self.net_mmio.ownsAddr(mmio.phys_addr)) {
+                        if (mmio.is_write != 0) {
+                            self.net_mmio.write(mmio.phys_addr, slice, self.mem.bytes);
+                        } else {
+                            self.net_mmio.read(mmio.phys_addr, slice);
+                        }
+                        self.pulseIrq(NET_IRQ, self.net_mmio.irqPending());
                     } else if (mmio.is_write == 0) {
                         @memset(slice, 0);
                     }

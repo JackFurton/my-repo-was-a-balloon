@@ -15,6 +15,7 @@ pub const Command = union(enum) {
     inflate_mib: u32,
     deflate_mib: u32,
     set_mib: u32,
+    snapshot: []const u8,
     quit: void,
 };
 
@@ -34,6 +35,10 @@ pub fn parseCommand(raw: []const u8) ParseError!Command {
     if (std.mem.indexOfScalar(u8, trimmed, ' ')) |sp| {
         const verb = trimmed[0..sp];
         const arg = std.mem.trim(u8, trimmed[sp + 1 ..], " \t");
+        if (std.mem.eql(u8, verb, "snapshot")) {
+            if (arg.len == 0) return error.UnknownCommand;
+            return .{ .snapshot = arg };
+        }
         const val = std.fmt.parseInt(u32, arg, 10) catch return error.InvalidNumber;
         if (std.mem.eql(u8, verb, "inflate")) return .{ .inflate_mib = val };
         if (std.mem.eql(u8, verb, "deflate")) return .{ .deflate_mib = val };
@@ -53,6 +58,8 @@ pub const StatusSnapshot = struct {
     blk_bytes_read: u64,
     blk_bytes_written: u64,
     rng_bytes: u64,
+    net_rx_packets: u64,
+    net_tx_packets: u64,
     serial_tx: usize,
     serial_rx: usize,
 };
@@ -60,7 +67,7 @@ pub const StatusSnapshot = struct {
 pub fn formatStatusJson(buf: []u8, s: StatusSnapshot) ![]const u8 {
     return std.fmt.bufPrint(
         buf,
-        "{{\"mem_mib\":{d},\"balloon_target_pages\":{d},\"balloon_actual_pages\":{d},\"inflated_pages\":{d},\"deflated_pages\":{d},\"reclaim_calls\":{d},\"blk_requests\":{d},\"blk_bytes_read\":{d},\"blk_bytes_written\":{d},\"rng_bytes\":{d},\"serial_tx\":{d},\"serial_rx\":{d}}}\n",
+        "{{\"mem_mib\":{d},\"balloon_target_pages\":{d},\"balloon_actual_pages\":{d},\"inflated_pages\":{d},\"deflated_pages\":{d},\"reclaim_calls\":{d},\"blk_requests\":{d},\"blk_bytes_read\":{d},\"blk_bytes_written\":{d},\"rng_bytes\":{d},\"net_rx_packets\":{d},\"net_tx_packets\":{d},\"serial_tx\":{d},\"serial_rx\":{d}}}\n",
         .{
             s.mem_mib,
             s.balloon_target_pages,
@@ -72,6 +79,8 @@ pub fn formatStatusJson(buf: []u8, s: StatusSnapshot) ![]const u8 {
             s.blk_bytes_read,
             s.blk_bytes_written,
             s.rng_bytes,
+            s.net_rx_packets,
+            s.net_tx_packets,
             s.serial_tx,
             s.serial_rx,
         },
@@ -162,6 +171,8 @@ test "parseCommand parses valid and rejects invalid control commands" {
     try std.testing.expectEqual(Command{ .inflate_mib = 64 }, try parseCommand("inflate 64\n"));
     try std.testing.expectEqual(Command{ .deflate_mib = 16 }, try parseCommand("deflate 16"));
     try std.testing.expectEqual(Command{ .set_mib = 128 }, try parseCommand("set 128\n"));
+    const snap_cmd = try parseCommand("snapshot /tmp/vm.snap\n");
+    try std.testing.expectEqualStrings("/tmp/vm.snap", snap_cmd.snapshot);
     try std.testing.expectError(error.Empty, parseCommand("  \n"));
     try std.testing.expectError(error.InvalidNumber, parseCommand("inflate nope"));
     try std.testing.expectError(error.UnknownCommand, parseCommand("explode 99"));

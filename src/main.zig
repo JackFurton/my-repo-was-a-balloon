@@ -3,6 +3,7 @@
 const std = @import("std");
 const kvm = @import("kvm.zig");
 const vm_mod = @import("vm.zig");
+const snapshot_mod = @import("snapshot.zig");
 
 const DEFAULT_MEM_MIB: usize = 64;
 const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
@@ -12,6 +13,7 @@ const Action = enum {
     demo,
     elf,
     linux,
+    restore,
     check,
 };
 
@@ -31,10 +33,13 @@ fn printUsage() void {
         \\  --initrd <path>      Optional initramfs image (with --kernel)
         \\  --disk <path>        Attach a raw disk image as virtio-blk (0xd0001000, IRQ 6)
         \\  --disk-ro            Mount --disk read-only
+        \\  --tap <ifname>       Attach a Linux TAP device as virtio-net (0xd0003000, IRQ 8)
+        \\  --save-snapshot <p>  Save VM snapshot on exit (BLNSNAP1 format)
+        \\  --load-snapshot <p>  Restore and resume VM from a snapshot file
         \\  --cmdline <string>   Kernel command line (default: "{s}")
         \\  --memory <MiB>       Guest RAM size in MiB (default: {d})
         \\  --balloon <MiB>      Initial virtio-balloon inflate target in MiB (default: 0)
-        \\  --api-sock <path>    UNIX control socket (status, inflate, deflate, set, quit)
+        \\  --api-sock <path>    UNIX control socket (status, inflate, deflate, set, snapshot, quit)
         \\
     , .{ DEFAULT_CMDLINE, DEFAULT_MEM_MIB });
 }
@@ -79,6 +84,9 @@ pub fn main(init: std.process.Init) !void {
     var initrd_path: ?[]const u8 = null;
     var disk_path: ?[]const u8 = null;
     var disk_ro = false;
+    var tap_name: ?[]const u8 = null;
+    var save_snap_path: ?[]const u8 = null;
+    var load_snap_path: ?[]const u8 = null;
     var api_sock_path: ?[]const u8 = null;
     var cmdline: []const u8 = DEFAULT_CMDLINE;
     var mem_mib: usize = DEFAULT_MEM_MIB;
@@ -115,6 +123,13 @@ pub fn main(init: std.process.Init) !void {
             disk_path = nextArg(args, &i, "--disk");
         } else if (std.mem.eql(u8, arg, "--disk-ro")) {
             disk_ro = true;
+        } else if (std.mem.eql(u8, arg, "--tap")) {
+            tap_name = nextArg(args, &i, "--tap");
+        } else if (std.mem.eql(u8, arg, "--save-snapshot")) {
+            save_snap_path = nextArg(args, &i, "--save-snapshot");
+        } else if (std.mem.eql(u8, arg, "--load-snapshot")) {
+            load_snap_path = nextArg(args, &i, "--load-snapshot");
+            action = .restore;
         } else if (std.mem.eql(u8, arg, "--api-sock")) {
             api_sock_path = nextArg(args, &i, "--api-sock");
         } else if (std.mem.eql(u8, arg, "--cmdline")) {
@@ -163,8 +178,15 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    const enable_irqchip = (action == .linux);
-    var microvm = vm_mod.MicroVm.init(mem_mib * 1024 * 1024, enable_irqchip) catch |err| {
+    const enable_irqchip = (action == .linux or action == .restore);
+    const effective_mem_bytes: usize = if (action == .restore) blk: {
+        const snap_size = snapshot_mod.peekMemSize(load_snap_path.?) catch |err| {
+            std.debug.print("error: failed to read snapshot header `{s}`: {s}\n", .{ load_snap_path.?, @errorName(err) });
+            std.process.exit(1);
+        };
+        break :blk @intCast(snap_size);
+    } else mem_mib * 1024 * 1024;
+    var microvm = vm_mod.MicroVm.init(effective_mem_bytes, enable_irqchip) catch |err| {
         printError(err);
         std.process.exit(1);
     };
@@ -173,6 +195,13 @@ pub fn main(init: std.process.Init) !void {
     if (disk_path) |p| {
         microvm.attachDisk(p, disk_ro) catch |err| {
             std.debug.print("error: failed to attach disk `{s}`: {s}\n", .{ p, @errorName(err) });
+            std.process.exit(1);
+        };
+    }
+
+    if (tap_name) |t| {
+        microvm.attachTap(t) catch |err| {
+            std.debug.print("error: failed to attach tap `{s}`: {s}\n", .{ t, @errorName(err) });
             std.process.exit(1);
         };
     }
@@ -213,11 +242,19 @@ pub fn main(init: std.process.Init) !void {
                 null;
             break :blk microvm.bootLinux(kernel, initrd, cmdline);
         },
+        .restore => microvm.resumeSnapshot(load_snap_path.?),
         .check => unreachable,
     } catch |err| {
         printError(err);
         std.process.exit(1);
     };
+
+    if (save_snap_path) |p| {
+        microvm.saveSnapshot(p) catch |err| {
+            std.debug.print("error: failed to save snapshot `{s}`: {s}\n", .{ p, @errorName(err) });
+            std.process.exit(1);
+        };
+    }
 
     std.debug.print(
         \\[balloon] action={s} mem={d}MiB exit={s} io_exits={d} mmio_exits={d} serial_bytes={d} rip=0x{x} rax=0x{x}
@@ -241,9 +278,11 @@ test {
     _ = @import("serial.zig");
     _ = @import("x86_64.zig");
     _ = @import("control.zig");
+    _ = @import("snapshot.zig");
     _ = @import("virtio/queue.zig");
     _ = @import("virtio/mmio.zig");
     _ = @import("virtio/balloon.zig");
     _ = @import("virtio/blk.zig");
     _ = @import("virtio/rng.zig");
+    _ = @import("virtio/net.zig");
 }

@@ -39,28 +39,36 @@ Then boot something:
 | `0xD000_0000` | 5 | `virtio-balloon` (`id=5`) | `madvise(MADV_DONTNEED)` reclaim |
 | `0xD000_1000` | 6 | `virtio-blk` (`id=2`) | raw disk image (`--disk`, optional `--disk-ro`) |
 | `0xD000_2000` | 7 | `virtio-rng` (`id=4`) | Linux `getrandom(2)` |
+| `0xD000_3000` | 8 | `virtio-net` (`id=1`) | Linux TAP interface (`--tap`) |
 
-Example Linux cmdline suffix to register all three devices:
+Example Linux cmdline suffix to register all four devices:
 
 ```
-virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7
+virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:8
 ```
 
 ## Live Control Socket (`--api-sock`)
 
 ```bash
-echo "status"      | socat - UNIX-CONNECT:/tmp/balloon.sock
-echo "inflate 64"  | socat - UNIX-CONNECT:/tmp/balloon.sock
-echo "deflate 32"  | socat - UNIX-CONNECT:/tmp/balloon.sock
-echo "set 16"      | socat - UNIX-CONNECT:/tmp/balloon.sock
-echo "quit"        | socat - UNIX-CONNECT:/tmp/balloon.sock
+echo "status"             | socat - UNIX-CONNECT:/tmp/balloon.sock
+echo "inflate 64"         | socat - UNIX-CONNECT:/tmp/balloon.sock
+echo "deflate 32"         | socat - UNIX-CONNECT:/tmp/balloon.sock
+echo "set 16"             | socat - UNIX-CONNECT:/tmp/balloon.sock
+echo "snapshot vm.snap"   | socat - UNIX-CONNECT:/tmp/balloon.sock
+echo "quit"               | socat - UNIX-CONNECT:/tmp/balloon.sock
+```
+
+## Snapshots
+
+```bash
+./zig-out/bin/balloon --elf zig-out/bin/guest-hello.elf --save-snapshot vm.snap
+./zig-out/bin/balloon --load-snapshot vm.snap
 ```
 
 ## Roadmap
 
 - [x] **M0**: Zero-libc `/dev/kvm` wrapper, packed x86_64 paging/GDT setup, COM1 UART, 64-bit long-mode & 16-bit real-mode guest execution
 - [x] **M1**: ELF64 loader, Linux `boot_params`/E820/cmdline/initrd setup, CPUID + irqchip/PIT2, COM1 RX FIFO + IRQ4, freestanding Zig test guest
-- [x] **M2**: `virtio-mmio` v2 transport, split virtqueue, **`virtio-balloon`**, **`virtio-blk`**, and **`virtio-rng`**
-- [x] **M3 (partial)**: Non-blocking UNIX domain control socket (`status` / `inflate` / `deflate` / `set` / `quit`)
-- [ ] **M3 (next)**: `virtio-net` over TAP + multi-vCPU SMP
-- [ ] **M4**: Snapshot/restore, `seccomp-bpf` jailer, boot **Duke** inside `balloon`
+- [x] **M2**: `virtio-mmio` v2 transport, split virtqueue, **`virtio-balloon`**, **`virtio-blk`**, **`virtio-rng`**, and **`virtio-net`** (TAP)
+- [x] **M3**: Non-blocking UNIX domain control socket (`status` / `inflate` / `deflate` / `set` / `snapshot` / `quit`) + snapshot save/restore (`BLNSNAP1`)
+- [ ] **M4**: Multi-vCPU SMP, `seccomp-bpf` jailer, boot **Duke** (the Java kernel!) inside `balloon`
