@@ -128,7 +128,7 @@ fetch_assets() {
         chmod +x "${stage}/bin/busybox"
 
         # Symlink common applets so ash has tools immediately.
-        for applet in sh ash ls cat echo dd rm mount umount mkdir ps free top dmesg grep awk sed head tail wc uname poweroff reboot sleep; do
+        for applet in sh ash ls cat echo dd rm mount umount mkdir mknod ps free top dmesg grep awk sed head tail wc uname poweroff reboot sleep setsid cttyhack; do
             ln -sf busybox "${stage}/bin/${applet}"
         done
 
@@ -138,6 +138,10 @@ mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 
+if [ ! -c /dev/ttyS0 ]; then
+    mknod -m 660 /dev/ttyS0 c 4 64 2>/dev/null || true
+fi
+
 echo ""
 echo "=== balloon Linux demo ==="
 uname -a
@@ -145,6 +149,14 @@ free -m
 echo "Tip: check \`free -m\` after running \`inflate 64\` / \`deflate 32\` on the host."
 echo ""
 
+if [ -x /bin/cttyhack ]; then
+    if [ "$$" -eq 1 ]; then
+        # Running as PID 1: do not use `setsid` (BusyBox setsid forks for a
+        # session leader and the exiting parent would panic the kernel).
+        exec /bin/cttyhack /bin/sh
+    fi
+    exec setsid /bin/cttyhack /bin/sh
+fi
 exec /bin/sh
 INIT_EOF
         chmod +x "${stage}/init"

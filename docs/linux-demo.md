@@ -20,6 +20,8 @@ zig build
 ./scripts/demo-linux-balloon.sh --fetch
 ```
 
+Press `Ctrl-A x` to exit the interactive serial console cleanly and restore your terminal (`Ctrl-A h` for help, `Ctrl-A a` to send a literal `Ctrl-A`), or run `poweroff -f` from inside Linux.
+
 Or pass your own images:
 
 ```bash

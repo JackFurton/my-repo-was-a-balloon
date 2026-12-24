@@ -92,6 +92,7 @@ pub const MicroVm = struct {
     quit_requested: bool = false,
     has_irqchip: bool = false,
     interactive_serial: bool = false,
+    escape_state: termios_mod.EscapeState = .{},
     enable_jail: bool = false,
     cpu_count: u32 = 1,
 
@@ -425,6 +426,21 @@ pub const MicroVm = struct {
         return self.runLoop();
     }
 
+    fn writeAll(fd: linux.fd_t, bytes: []const u8) void {
+        var written: usize = 0;
+        while (written < bytes.len) {
+            const rc = linux.write(fd, bytes[written..].ptr, bytes.len - written);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {
+                    if (rc == 0) return;
+                    written += rc;
+                },
+                .INTR => continue,
+                else => return,
+            }
+        }
+    }
+
     fn pollHostStdin(self: *MicroVm) void {
         var fds = [_]linux.pollfd{.{
             .fd = linux.STDIN_FILENO,
@@ -440,7 +456,21 @@ pub const MicroVm = struct {
         if (linux.errno(n_rc) != .SUCCESS or n_rc == 0) return;
 
         for (buf[0..n_rc]) |b| {
-            if (!self.serial.enqueueRx(b)) break;
+            switch (self.escape_state.feed(b)) {
+                .none => {},
+                .quit => {
+                    self.quit_requested = true;
+                    break;
+                },
+                .help => writeAll(linux.STDERR_FILENO, termios_mod.ESCAPE_HELP),
+                .forward_one => |out| {
+                    if (!self.serial.enqueueRx(out)) break;
+                },
+                .forward_two => |pair| {
+                    if (!self.serial.enqueueRx(pair[0])) break;
+                    if (!self.serial.enqueueRx(pair[1])) break;
+                },
+            }
         }
         self.syncSerialIrq();
     }
@@ -454,6 +484,9 @@ pub const MicroVm = struct {
     }
 
     fn runLoop(self: *MicroVm) kvm.KvmError!RunStats {
+        if (self.interactive_serial) {
+            std.debug.print("[balloon] serial console active (Ctrl-A x to quit)\n", .{});
+        }
         var raw_guard = if (self.interactive_serial) termios_mod.enableRawMode(linux.STDIN_FILENO) else null;
         defer if (raw_guard) |*g| g.restore();
 

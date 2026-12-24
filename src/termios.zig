@@ -42,6 +42,40 @@ pub fn applyRawFlags(orig: linux.termios) linux.termios {
     return raw;
 }
 
+pub const ESCAPE_BYTE: u8 = 0x01; // Ctrl-A
+pub const ESCAPE_HELP: []const u8 = "\r\n[balloon] Ctrl-A x: quit, Ctrl-A a: send Ctrl-A, Ctrl-A h: help\r\n";
+
+pub const EscapeAction = union(enum) {
+    none,
+    quit,
+    help,
+    forward_one: u8,
+    forward_two: [2]u8,
+};
+
+/// Minimal QEMU-style `Ctrl-A` escape parser for interactive raw serial consoles.
+pub const EscapeState = struct {
+    escaped: bool = false,
+
+    pub fn feed(self: *EscapeState, byte: u8) EscapeAction {
+        if (!self.escaped) {
+            if (byte == ESCAPE_BYTE) {
+                self.escaped = true;
+                return .none;
+            }
+            return .{ .forward_one = byte };
+        }
+
+        self.escaped = false;
+        return switch (byte) {
+            'x', 'X' => .quit,
+            'h' => .help,
+            'a', ESCAPE_BYTE => .{ .forward_one = ESCAPE_BYTE },
+            else => .{ .forward_two = .{ ESCAPE_BYTE, byte } },
+        };
+    }
+};
+
 /// RAII-style guard that restores saved terminal attributes on `restore()`.
 pub const RawGuard = struct {
     fd: linux.fd_t,
@@ -181,4 +215,47 @@ test "RawGuard.restore is a safe no-op when inactive" {
     try std.testing.expect(!guard.active);
     guard.restore();
     try std.testing.expect(!guard.active);
+}
+
+test "EscapeState handles normal passthrough, quit, literal Ctrl-A, help, and unknown bytes" {
+    var esc: EscapeState = .{};
+
+    // Normal passthrough
+    try std.testing.expectEqual(EscapeAction{ .forward_one = 'l' }, esc.feed('l'));
+    try std.testing.expectEqual(EscapeAction{ .forward_one = 's' }, esc.feed('s'));
+    try std.testing.expectEqual(EscapeAction{ .forward_one = 0x03 }, esc.feed(0x03));
+    try std.testing.expectEqual(EscapeAction{ .forward_one = '\r' }, esc.feed('\r'));
+    try std.testing.expect(!esc.escaped);
+
+    // Ctrl-A x / Ctrl-A X -> quit
+    try std.testing.expectEqual(EscapeAction.none, esc.feed(ESCAPE_BYTE));
+    try std.testing.expect(esc.escaped);
+    try std.testing.expectEqual(EscapeAction.quit, esc.feed('x'));
+    try std.testing.expect(!esc.escaped);
+
+    try std.testing.expectEqual(EscapeAction.none, esc.feed(ESCAPE_BYTE));
+    try std.testing.expectEqual(EscapeAction.quit, esc.feed('X'));
+    try std.testing.expect(!esc.escaped);
+
+    // Ctrl-A a / Ctrl-A Ctrl-A -> single literal 0x01
+    try std.testing.expectEqual(EscapeAction.none, esc.feed(ESCAPE_BYTE));
+    try std.testing.expectEqual(EscapeAction{ .forward_one = ESCAPE_BYTE }, esc.feed('a'));
+    try std.testing.expect(!esc.escaped);
+
+    try std.testing.expectEqual(EscapeAction.none, esc.feed(ESCAPE_BYTE));
+    try std.testing.expectEqual(EscapeAction{ .forward_one = ESCAPE_BYTE }, esc.feed(ESCAPE_BYTE));
+    try std.testing.expect(!esc.escaped);
+
+    // Ctrl-A h -> help
+    try std.testing.expectEqual(EscapeAction.none, esc.feed(ESCAPE_BYTE));
+    try std.testing.expectEqual(EscapeAction.help, esc.feed('h'));
+    try std.testing.expect(!esc.escaped);
+
+    // Ctrl-A z -> forward 0x01 followed by 'z'
+    try std.testing.expectEqual(EscapeAction.none, esc.feed(ESCAPE_BYTE));
+    try std.testing.expectEqual(EscapeAction{ .forward_two = .{ ESCAPE_BYTE, 'z' } }, esc.feed('z'));
+    try std.testing.expect(!esc.escaped);
+
+    // Byte after unknown escape passes through normally
+    try std.testing.expectEqual(EscapeAction{ .forward_one = 'q' }, esc.feed('q'));
 }
