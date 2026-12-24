@@ -1,9 +1,11 @@
 //! `balloon` — a Firecracker-style microVM runner on `/dev/kvm` in pure Zig (zero libc).
 
 const std = @import("std");
+const linux = std.os.linux;
 const kvm = @import("kvm.zig");
 const vm_mod = @import("vm.zig");
 const snapshot_mod = @import("snapshot.zig");
+const ctl_client = @import("ctl_client.zig");
 
 const DEFAULT_MEM_MIB: usize = 64;
 const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
@@ -28,6 +30,7 @@ fn printUsage() void {
         \\  balloon --elf <path>                 Boot a freestanding x86_64 ELF64 binary
         \\  balloon --kernel <vmlinux> [opts]    Boot an uncompressed Linux ELF64 kernel
         \\  balloon --limine <kernel.elf>        Boot a higher-half Limine v6 kernel (e.g. Duke!)
+        \\  balloon ctl <sock> <command...>      Send a live command to --api-sock and print JSON reply
         \\  balloon --check                      Probe /dev/kvm API version and capabilities
         \\  balloon --help                       Show this message
         \\
@@ -77,9 +80,66 @@ fn nextArg(args: []const []const u8, i: *usize, flag: []const u8) []const u8 {
     return args[i.*];
 }
 
+fn writeStdout(bytes: []const u8) void {
+    var written: usize = 0;
+    while (written < bytes.len) {
+        const rc = linux.write(linux.STDOUT_FILENO, bytes[written..].ptr, bytes.len - written);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) return;
+                written += rc;
+            },
+            .INTR => continue,
+            else => return,
+        }
+    }
+}
+
+fn runCtl(args: []const []const u8) noreturn {
+    if (args.len < 4) {
+        std.debug.print("error: usage: balloon ctl <sock> <command...>\n", .{});
+        std.process.exit(1);
+    }
+
+    const sock_path = args[2];
+    var cmd_buf: [256]u8 = undefined;
+    var cmd_len: usize = 0;
+    for (args[3..], 0..) |part, idx| {
+        if (idx > 0) {
+            if (cmd_len + 1 > cmd_buf.len) {
+                std.debug.print("error: CommandTooLong\n", .{});
+                std.process.exit(1);
+            }
+            cmd_buf[cmd_len] = ' ';
+            cmd_len += 1;
+        }
+        if (cmd_len + part.len > cmd_buf.len) {
+            std.debug.print("error: CommandTooLong\n", .{});
+            std.process.exit(1);
+        }
+        @memcpy(cmd_buf[cmd_len .. cmd_len + part.len], part);
+        cmd_len += part.len;
+    }
+
+    var reply_buf: [4096]u8 = undefined;
+    const reply = ctl_client.sendCommand(sock_path, cmd_buf[0..cmd_len], &reply_buf) catch |err| {
+        std.debug.print("error: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    writeStdout(reply);
+    if (reply.len > 0 and reply[reply.len - 1] != '\n') {
+        writeStdout("\n");
+    }
+    std.process.exit(0);
+}
+
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
+
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "ctl")) {
+        runCtl(args);
+    }
 
     var action: Action = .demo;
     var mode: vm_mod.BootMode = .long64;
@@ -309,9 +369,13 @@ test {
     _ = @import("serial.zig");
     _ = @import("x86_64.zig");
     _ = @import("control.zig");
+    _ = @import("ctl_client.zig");
     _ = @import("snapshot.zig");
     _ = @import("seccomp.zig");
     _ = @import("limine.zig");
+    _ = @import("acpi.zig");
+    _ = @import("hpet.zig");
+    _ = @import("termios.zig");
     _ = @import("virtio/queue.zig");
     _ = @import("virtio/mmio.zig");
     _ = @import("virtio/balloon.zig");

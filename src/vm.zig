@@ -16,6 +16,9 @@ const control_mod = @import("control.zig");
 const snapshot_mod = @import("snapshot.zig");
 const limine_mod = @import("limine.zig");
 const seccomp_mod = @import("seccomp.zig");
+const acpi_mod = @import("acpi.zig");
+const hpet_mod = @import("hpet.zig");
+const termios_mod = @import("termios.zig");
 
 pub const BALLOON_MMIO_ADDR: u64 = virtio_mmio.MMIO_BASE_ADDR;
 pub const BALLOON_IRQ: u32 = 5;
@@ -42,7 +45,7 @@ pub const RunStats = struct {
     final_rax: u64 = 0,
 };
 
-pub const VmError = kvm.KvmError || elf.ElfError || linux_boot.BootError;
+pub const VmError = kvm.KvmError || elf.ElfError || linux_boot.BootError || acpi_mod.AcpiError;
 
 const StdoutSink = struct {
     pub fn writeByte(_: *@This(), byte: u8) void {
@@ -75,6 +78,7 @@ pub const MicroVm = struct {
     vcpu: kvm.Vcpu,
     mem: GuestMemory,
     serial: serial_mod.Serial = .{},
+    hpet: hpet_mod.Hpet = .{},
     balloon: virtio_balloon.BalloonDevice = .{},
     balloon_mmio: virtio_mmio.MmioTransport(virtio_balloon.BalloonDevice) = undefined,
     blk: virtio_blk.BlkDevice = .{},
@@ -368,6 +372,16 @@ pub const MicroVm = struct {
             limine_mod.DEFAULT_KERNEL_PHYS_BASE,
         );
 
+        const acpi_layout = try acpi_mod.writeAcpiTables(self.mem.bytes, .{
+            .base_addr = acpi_mod.DEFAULT_ACPI_BASE,
+            .cpu_count = self.cpu_count,
+        });
+        const acpi_size = std.mem.alignForward(
+            u64,
+            acpi_layout.hpet_addr + @sizeOf(acpi_mod.HpetTable) - acpi_mod.DEFAULT_ACPI_BASE,
+            0x1000,
+        );
+
         const kernel_size = loaded.load_end - loaded.load_start;
         const report = limine_mod.patchRequests(
             self.mem.bytes,
@@ -378,6 +392,9 @@ pub const MicroVm = struct {
                 .kernel_phys_base = limine_mod.DEFAULT_KERNEL_PHYS_BASE,
                 .kernel_virt_base = limine_mod.DEFAULT_KERNEL_VIRT_BASE,
                 .kernel_size = kernel_size,
+                .rsdp_addr = acpi_layout.rsdp_addr,
+                .acpi_base = acpi_mod.DEFAULT_ACPI_BASE,
+                .acpi_size = acpi_size,
                 .cpu_count = self.cpu_count,
             },
         );
@@ -437,6 +454,9 @@ pub const MicroVm = struct {
     }
 
     fn runLoop(self: *MicroVm) kvm.KvmError!RunStats {
+        var raw_guard = if (self.interactive_serial) termios_mod.enableRawMode(linux.STDIN_FILENO) else null;
+        defer if (raw_guard) |*g| g.restore();
+
         if (self.enable_jail) {
             seccomp_mod.install() catch return error.IoctlFailed;
         }
@@ -520,6 +540,9 @@ pub const MicroVm = struct {
                         stats.final_rip = final_regs.rip;
                         stats.final_rax = final_regs.rax;
                         return stats;
+                    } else if (io.port == 0x64 and io.direction == .in) {
+                        // i8042 status port: report empty output buffer so PS/2 drain loops exit immediately.
+                        @memset(data, 0x00);
                     } else if (io.direction == .in) {
                         @memset(data, 0xFF);
                     }
@@ -564,6 +587,12 @@ pub const MicroVm = struct {
                             self.net_mmio.read(mmio.phys_addr, slice);
                         }
                         self.pulseIrq(NET_IRQ, self.net_mmio.irqPending());
+                    } else if (self.hpet.ownsAddr(mmio.phys_addr)) {
+                        if (mmio.is_write != 0) {
+                            self.hpet.write(mmio.phys_addr, slice);
+                        } else {
+                            self.hpet.read(mmio.phys_addr, slice);
+                        }
                     } else if (mmio.is_write == 0) {
                         @memset(slice, 0);
                     }

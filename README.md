@@ -50,14 +50,18 @@ virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmi
 
 ## Live Control Socket (`--api-sock`)
 
+Use the built-in zero-libc `balloon ctl` subcommand (no `socat` needed):
+
 ```bash
-echo "status"             | socat - UNIX-CONNECT:/tmp/balloon.sock
-echo "inflate 64"         | socat - UNIX-CONNECT:/tmp/balloon.sock
-echo "deflate 32"         | socat - UNIX-CONNECT:/tmp/balloon.sock
-echo "set 16"             | socat - UNIX-CONNECT:/tmp/balloon.sock
-echo "snapshot vm.snap"   | socat - UNIX-CONNECT:/tmp/balloon.sock
-echo "quit"               | socat - UNIX-CONNECT:/tmp/balloon.sock
+./zig-out/bin/balloon ctl /tmp/balloon.sock status
+./zig-out/bin/balloon ctl /tmp/balloon.sock inflate 64
+./zig-out/bin/balloon ctl /tmp/balloon.sock deflate 32
+./zig-out/bin/balloon ctl /tmp/balloon.sock set 16
+./zig-out/bin/balloon ctl /tmp/balloon.sock snapshot vm.snap
+./zig-out/bin/balloon ctl /tmp/balloon.sock quit
 ```
+
+See [docs/linux-demo.md](docs/linux-demo.md) for a full walkthrough of booting Linux + BusyBox with live balloon inflation/deflation (`./scripts/demo-linux-balloon.sh`) and testing Duke.
 
 ## Snapshots
 
@@ -72,4 +76,4 @@ echo "quit"               | socat - UNIX-CONNECT:/tmp/balloon.sock
 - [x] **M1**: ELF64 loader, Linux `boot_params`/E820/cmdline/initrd setup, CPUID + irqchip/PIT2, COM1 RX FIFO + IRQ4, freestanding Zig test guest
 - [x] **M2**: `virtio-mmio` v2 transport, split virtqueue, **`virtio-balloon`**, **`virtio-blk`**, **`virtio-rng`**, and **`virtio-net`** (TAP)
 - [x] **M3**: Non-blocking UNIX domain control socket (`status` / `inflate` / `deflate` / `set` / `snapshot` / `quit`) + snapshot save/restore (`BLNSNAP1`)
-- [x] **M4**: Multi-vCPU SMP (`--cpus N`), `seccomp-bpf` allowlist jailer (`--jail`), and **Limine v6 protocol loader** (`--limine`) ready for **Duke**!
+- [x] **M4**: Multi-vCPU SMP (`--cpus N`), `seccomp-bpf` allowlist jailer (`--jail`), **Limine v6 protocol loader** (`--limine`) with ACPI v2 (`RSDP`/`XSDT`/`MADT`/`HPET`) tables, HPET MMIO (`0xFED0_0000`), raw-mode interactive serial console, and `balloon ctl` CLI — ready for **Duke**!
