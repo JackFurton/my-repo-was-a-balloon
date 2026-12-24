@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Check formatting
+        run: zig fmt --check .
+
+      - name: Run unit & KVM ABI tests
+        run: zig build test --summary all
+
+      - name: Build balloon (Debug)
+        run: zig build
+
+      - name: Build balloon (ReleaseSmall) & verify static ELF
+        run: |
+          zig build -Doptimize=ReleaseSmall
+          file zig-out/bin/balloon
+          ls -lh zig-out/bin/balloon

@@ -1,0 +1,12 @@
+.{
+    .name = .balloon,
+    .version = "0.0.1",
+    .fingerprint = 0x643b3b90a53e2980,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+    },
+}
