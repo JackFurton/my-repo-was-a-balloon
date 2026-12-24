@@ -73,6 +73,8 @@ pub const allowed_syscalls = [_]linux.SYS{
     .exit,
     .exit_group,
     .futex,
+    .gettid,
+    .writev,
     .clock_gettime,
     .getrandom,
     .clone,
