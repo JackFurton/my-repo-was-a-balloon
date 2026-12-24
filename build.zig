@@ -21,6 +21,27 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the balloon microVM");
     run_step.dependOn(&run_cmd.step);
 
+    // Optional freestanding x86_64 Zig test guest compiled to ELF64.
+    const guest_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .freestanding,
+        .abi = .none,
+    });
+    const guest_exe = b.addExecutable(.{
+        .name = "guest-hello.elf",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("guest/hello.zig"),
+            .target = guest_target,
+            .optimize = .ReleaseSmall,
+            .code_model = .kernel,
+            .red_zone = false,
+        }),
+    });
+    guest_exe.setLinkerScript(b.path("guest/linker.ld"));
+    const install_guest = b.addInstallArtifact(guest_exe, .{});
+    const guest_step = b.step("guest", "Build the freestanding x86_64 Zig test guest ELF64");
+    guest_step.dependOn(&install_guest.step);
+
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),

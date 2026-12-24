@@ -49,6 +49,7 @@ pub const ioctls = struct {
     pub const CREATE_VM = IO(0x01);
     pub const CHECK_EXTENSION = IO(0x03);
     pub const GET_VCPU_MMAP_SIZE = IO(0x04);
+    pub const GET_SUPPORTED_CPUID = IOWR(0x05, Cpuid2);
 
     // VM ioctls
     pub const CREATE_VCPU = IO(0x41);
@@ -65,6 +66,9 @@ pub const ioctls = struct {
     pub const SET_REGS = IOW(0x82, Regs);
     pub const GET_SREGS = IOR(0x83, Sregs);
     pub const SET_SREGS = IOW(0x84, Sregs);
+    pub const GET_MSRS = IOWR(0x88, Msrs);
+    pub const SET_MSRS = IOW(0x89, Msrs);
+    pub const SET_CPUID2 = IOW(0x90, Cpuid2);
 };
 
 pub const Cap = enum(usize) {
@@ -110,9 +114,53 @@ pub const IrqLevel = extern struct {
     level: u32,
 };
 
+pub const PIT_SPEAKER_DUMMY: u32 = 1;
+
 pub const PitConfig = extern struct {
     flags: u32 = 0,
     pad: [15]u32 = @splat(0),
+};
+
+pub const CpuidEntry2 = extern struct {
+    function: u32 = 0,
+    index: u32 = 0,
+    flags: u32 = 0,
+    eax: u32 = 0,
+    ebx: u32 = 0,
+    ecx: u32 = 0,
+    edx: u32 = 0,
+    padding: [3]u32 = @splat(0),
+};
+
+pub const Cpuid2 = extern struct {
+    nent: u32 = 0,
+    padding: u32 = 0,
+    entries: [0]CpuidEntry2 = .{},
+};
+
+pub const MAX_CPUID_ENTRIES: usize = 256;
+
+pub const CpuidBuffer = extern struct {
+    header: Cpuid2 = .{},
+    entries: [MAX_CPUID_ENTRIES]CpuidEntry2 = @splat(.{}),
+
+    pub fn init(nent: u32) CpuidBuffer {
+        var buf: CpuidBuffer = .{};
+        buf.header.nent = nent;
+        return buf;
+    }
+};
+
+pub const MsrEntry = extern struct {
+    index: u32 = 0,
+    reserved: u32 = 0,
+    data: u64 = 0,
+};
+
+pub const Msrs = extern struct {
+    nmsrs: u32 = 0,
+    pad: u32 = 0,
+    entries: [0]MsrEntry = .{},
 };
 
 pub const Regs = extern struct {
@@ -315,6 +363,12 @@ pub const Kvm = struct {
         return ioctlChecked(self.fd, ioctls.GET_VCPU_MMAP_SIZE, 0);
     }
 
+    pub fn getSupportedCpuid(self: Kvm, buf: *CpuidBuffer) KvmError!usize {
+        buf.header.nent = MAX_CPUID_ENTRIES;
+        _ = try ioctlChecked(self.fd, ioctls.GET_SUPPORTED_CPUID, @intFromPtr(buf));
+        return buf.header.nent;
+    }
+
     pub fn createVm(self: Kvm) KvmError!Vm {
         const fd_usize = try ioctlChecked(self.fd, ioctls.CREATE_VM, 0);
         return .{
@@ -334,6 +388,28 @@ pub const Vm = struct {
 
     pub fn setUserMemoryRegion(self: Vm, region: UserspaceMemoryRegion) KvmError!void {
         _ = try ioctlChecked(self.fd, ioctls.SET_USER_MEMORY_REGION, @intFromPtr(&region));
+    }
+
+    pub fn setTssAddr(self: Vm, addr: u64) KvmError!void {
+        _ = try ioctlChecked(self.fd, ioctls.SET_TSS_ADDR, @intCast(addr));
+    }
+
+    pub fn setIdentityMapAddr(self: Vm, addr: u64) KvmError!void {
+        var val = addr;
+        _ = try ioctlChecked(self.fd, ioctls.SET_IDENTITY_MAP_ADDR, @intFromPtr(&val));
+    }
+
+    pub fn createIrqchip(self: Vm) KvmError!void {
+        _ = try ioctlChecked(self.fd, ioctls.CREATE_IRQCHIP, 0);
+    }
+
+    pub fn createPit2(self: Vm, cfg: PitConfig) KvmError!void {
+        _ = try ioctlChecked(self.fd, ioctls.CREATE_PIT2, @intFromPtr(&cfg));
+    }
+
+    pub fn setIrqLine(self: Vm, irq: u32, level: u32) KvmError!void {
+        const req: IrqLevel = .{ .irq = irq, .level = level };
+        _ = try ioctlChecked(self.fd, ioctls.IRQ_LINE, @intFromPtr(&req));
     }
 
     pub fn createVcpu(self: Vm, id: u32) KvmError!Vcpu {
@@ -393,6 +469,10 @@ pub const Vcpu = struct {
     pub fn setSregs(self: Vcpu, sregs: Sregs) KvmError!void {
         _ = try ioctlChecked(self.fd, ioctls.SET_SREGS, @intFromPtr(&sregs));
     }
+
+    pub fn setCpuid2(self: Vcpu, buf: *const CpuidBuffer) KvmError!void {
+        _ = try ioctlChecked(self.fd, ioctls.SET_CPUID2, @intFromPtr(buf));
+    }
 };
 
 // Compile-time + test ABI verification against host /usr/include/linux/kvm.h.
@@ -413,6 +493,10 @@ test "KVM ioctl numbers match host linux/kvm.h" {
     try std.testing.expectEqual(@as(u32, 0x4090ae82), ioctls.SET_REGS);
     try std.testing.expectEqual(@as(u32, 0x8138ae83), ioctls.GET_SREGS);
     try std.testing.expectEqual(@as(u32, 0x4138ae84), ioctls.SET_SREGS);
+    try std.testing.expectEqual(@as(u32, 0xc008ae05), ioctls.GET_SUPPORTED_CPUID);
+    try std.testing.expectEqual(@as(u32, 0x4008ae90), ioctls.SET_CPUID2);
+    try std.testing.expectEqual(@as(u32, 0xc008ae88), ioctls.GET_MSRS);
+    try std.testing.expectEqual(@as(u32, 0x4008ae89), ioctls.SET_MSRS);
 }
 
 test "KVM struct sizes and offsets match host linux/kvm.h" {
@@ -422,6 +506,12 @@ test "KVM struct sizes and offsets match host linux/kvm.h" {
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(Dtable));
     try std.testing.expectEqual(@as(usize, 312), @sizeOf(Sregs));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(PitConfig));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(CpuidEntry2));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(Cpuid2));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(MsrEntry));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(Msrs));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(IrqLevel));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(CpuidBuffer, "entries"));
 
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(Run, "exit_reason"));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(Run, "cr8"));

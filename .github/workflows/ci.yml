@@ -22,8 +22,11 @@ jobs:
       - name: Run unit & KVM ABI tests
         run: zig build test --summary all
 
-      - name: Build balloon (Debug)
-        run: zig build
+      - name: Build balloon (Debug) & freestanding test guest ELF64
+        run: |
+          zig build
+          zig build guest
+          file zig-out/bin/guest-hello.elf
 
       - name: Build balloon (ReleaseSmall) & verify static ELF
         run: |

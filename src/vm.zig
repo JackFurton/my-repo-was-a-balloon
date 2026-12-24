@@ -1,8 +1,10 @@
-//! MicroVM orchestration: guest memory mapping, vCPU setup, and KVM_RUN loop.
+//! MicroVM orchestration: guest memory, irqchip/PIT2, CPUID, ELF/Linux loaders, and KVM_RUN loop.
 
 const std = @import("std");
 const linux = std.os.linux;
 const kvm = @import("kvm.zig");
+const elf = @import("elf.zig");
+const linux_boot = @import("linux_boot.zig");
 const serial_mod = @import("serial.zig");
 const x86_64 = @import("x86_64.zig");
 
@@ -19,6 +21,8 @@ pub const RunStats = struct {
     final_rip: u64 = 0,
     final_rax: u64 = 0,
 };
+
+pub const VmError = kvm.KvmError || elf.ElfError || linux_boot.BootError;
 
 const StdoutSink = struct {
     pub fn writeByte(_: *@This(), byte: u8) void {
@@ -51,13 +55,22 @@ pub const MicroVm = struct {
     vcpu: kvm.Vcpu,
     mem: GuestMemory,
     serial: serial_mod.Serial = .{},
+    has_irqchip: bool = false,
+    interactive_serial: bool = false,
 
-    pub fn init(mem_size_bytes: usize) kvm.KvmError!MicroVm {
+    pub fn init(mem_size_bytes: usize, enable_irqchip: bool) kvm.KvmError!MicroVm {
         const k = try kvm.Kvm.open();
         errdefer k.close();
 
         const vm = try k.createVm();
         errdefer vm.close();
+
+        if (enable_irqchip) {
+            try vm.setTssAddr(linux_boot.TSS_ADDR);
+            try vm.setIdentityMapAddr(linux_boot.IDENTITY_MAP_ADDR);
+            try vm.createIrqchip();
+            try vm.createPit2(.{ .flags = kvm.PIT_SPEAKER_DUMMY });
+        }
 
         const mem = try GuestMemory.init(mem_size_bytes);
         errdefer mem.deinit();
@@ -73,11 +86,18 @@ pub const MicroVm = struct {
         const vcpu = try vm.createVcpu(0);
         errdefer vcpu.close();
 
+        // Populate guest CPUID from host-supported leaves.
+        var cpuid = kvm.CpuidBuffer.init(kvm.MAX_CPUID_ENTRIES);
+        if (k.getSupportedCpuid(&cpuid)) |_| {
+            vcpu.setCpuid2(&cpuid) catch {};
+        } else |_| {}
+
         return .{
             .kvm_handle = k,
             .vm = vm,
             .vcpu = vcpu,
             .mem = mem,
+            .has_irqchip = enable_irqchip,
         };
     }
 
@@ -112,11 +132,101 @@ pub const MicroVm = struct {
         return self.runLoop();
     }
 
+    /// Loads any x86_64 ELF64 binary into guest RAM and starts it in 64-bit long mode.
+    pub fn bootElf(self: *MicroVm, elf_image: []const u8) VmError!RunStats {
+        const loaded = try elf.loadElf64(elf_image, self.mem.bytes);
+
+        var sregs = try self.vcpu.getSregs();
+        x86_64.setupLongMode(self.mem.bytes, &sregs);
+        try self.vcpu.setSregs(sregs);
+
+        const regs: kvm.Regs = .{
+            .rip = loaded.entry_addr,
+            .rsp = x86_64.GUEST_STACK_TOP,
+        };
+        try self.vcpu.setRegs(regs);
+
+        return self.runLoop();
+    }
+
+    /// Loads an uncompressed Linux x86_64 `vmlinux` ELF64 kernel, writes `boot_params`
+    /// with E820/cmdline/optional initrd, and jumps to the kernel entry with `RSI = zero_page`.
+    pub fn bootLinux(
+        self: *MicroVm,
+        kernel_image: []const u8,
+        initrd_image: ?[]const u8,
+        cmdline: []const u8,
+    ) VmError!RunStats {
+        const loaded = try elf.loadElf64(kernel_image, self.mem.bytes);
+
+        var initrd_addr: u64 = 0;
+        var initrd_size: u64 = 0;
+        if (initrd_image) |rd| {
+            initrd_size = rd.len;
+            initrd_addr = try linux_boot.chooseInitrdAddr(self.mem.bytes.len, initrd_size);
+            self.mem.load(initrd_addr, rd);
+        }
+
+        try linux_boot.writeBootParams(self.mem.bytes, .{
+            .mem_size = self.mem.bytes.len,
+            .cmdline = cmdline,
+            .initrd_addr = initrd_addr,
+            .initrd_size = initrd_size,
+        });
+
+        var sregs = try self.vcpu.getSregs();
+        x86_64.setupLongMode(self.mem.bytes, &sregs);
+        try self.vcpu.setSregs(sregs);
+
+        const regs: kvm.Regs = .{
+            .rip = loaded.entry_addr,
+            .rsi = linux_boot.ZERO_PAGE_ADDR,
+            .rsp = x86_64.GUEST_STACK_TOP,
+        };
+        try self.vcpu.setRegs(regs);
+
+        self.interactive_serial = true;
+        return self.runLoop();
+    }
+
+    fn pollHostStdin(self: *MicroVm) void {
+        var fds = [_]linux.pollfd{.{
+            .fd = linux.STDIN_FILENO,
+            .events = linux.POLL.IN,
+            .revents = 0,
+        }};
+        const rc = linux.poll(&fds, 1, 0);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return;
+        if (fds[0].revents & linux.POLL.IN == 0) return;
+
+        var buf: [64]u8 = undefined;
+        const n_rc = linux.read(linux.STDIN_FILENO, &buf, buf.len);
+        if (linux.errno(n_rc) != .SUCCESS or n_rc == 0) return;
+
+        for (buf[0..n_rc]) |b| {
+            if (!self.serial.enqueueRx(b)) break;
+        }
+        self.syncSerialIrq();
+    }
+
+    fn syncSerialIrq(self: *MicroVm) void {
+        if (!self.has_irqchip) return;
+        if (self.serial.needsIrq()) {
+            self.vm.setIrqLine(serial_mod.COM1_IRQ, 1) catch {};
+            self.vm.setIrqLine(serial_mod.COM1_IRQ, 0) catch {};
+        }
+    }
+
     fn runLoop(self: *MicroVm) kvm.KvmError!RunStats {
         var stats: RunStats = .{ .exit_reason = .unknown };
         var sink: StdoutSink = .{};
+        var iter: usize = 0;
 
-        while (true) {
+        while (true) : (iter += 1) {
+            if (self.interactive_serial and (iter & 0xFF == 0)) {
+                self.pollHostStdin();
+            }
+
             const run = try self.vcpu.run();
             stats.exit_reason = run.exit_reason;
 
@@ -131,6 +241,14 @@ pub const MicroVm = struct {
                             .out => self.serial.handleOut(io.port, data, &sink),
                             _ => {},
                         }
+                        self.syncSerialIrq();
+                    } else if (io.port == 0x64 and io.direction == .out and data.len > 0 and data[0] == 0xFE) {
+                        // Keyboard controller reset pulse (used by `reboot=k`).
+                        const final_regs = try self.vcpu.getRegs();
+                        stats.serial_bytes = self.serial.bytes_written;
+                        stats.final_rip = final_regs.rip;
+                        stats.final_rax = final_regs.rax;
+                        return stats;
                     } else if (io.direction == .in) {
                         @memset(data, 0xFF);
                     }
@@ -138,7 +256,7 @@ pub const MicroVm = struct {
                 .mmio => {
                     stats.mmio_exits += 1;
                 },
-                .hlt, .shutdown => {
+                .hlt, .shutdown, .system_event => {
                     const final_regs = try self.vcpu.getRegs();
                     stats.serial_bytes = self.serial.bytes_written;
                     stats.final_rip = final_regs.rip;

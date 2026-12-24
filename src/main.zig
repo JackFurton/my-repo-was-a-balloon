@@ -4,23 +4,38 @@ const std = @import("std");
 const kvm = @import("kvm.zig");
 const vm_mod = @import("vm.zig");
 
-const DEFAULT_MEM_MIB: usize = 16;
+const DEFAULT_MEM_MIB: usize = 64;
+const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_CMDLINE: []const u8 = "console=ttyS0 reboot=k panic=1 pci=off";
+
+const Action = enum {
+    demo,
+    elf,
+    linux,
+    check,
+};
 
 fn printUsage() void {
     std.debug.print(
         \\balloon — Firecracker-style /dev/kvm microVM runner in pure Zig
         \\
         \\Usage:
-        \\  balloon                  Boot the M0 64-bit long-mode guest
-        \\  balloon --mode long64    Boot the M0 64-bit long-mode guest
-        \\  balloon --mode real16    Boot the M0 16-bit real-mode guest
-        \\  balloon --check          Probe /dev/kvm API version and capabilities
-        \\  balloon --help           Show this message
+        \\  balloon                              Boot the M0 64-bit long-mode guest
+        \\  balloon --mode <long64|real16>       Boot an M0 built-in guest payload
+        \\  balloon --elf <path>                 Boot a freestanding x86_64 ELF64 binary
+        \\  balloon --kernel <vmlinux> [opts]    Boot an uncompressed Linux ELF64 kernel
+        \\  balloon --check                      Probe /dev/kvm API version and capabilities
+        \\  balloon --help                       Show this message
         \\
-    , .{});
+        \\Options:
+        \\  --initrd <path>      Optional initramfs image (with --kernel)
+        \\  --cmdline <string>   Kernel command line (default: "{s}")
+        \\  --memory <MiB>       Guest RAM size in MiB (default: {d})
+        \\
+    , .{ DEFAULT_CMDLINE, DEFAULT_MEM_MIB });
 }
 
-fn printKvmHelp(err: kvm.KvmError) void {
+fn printError(err: anyerror) void {
     switch (err) {
         error.PermissionDenied => std.debug.print(
             \\error: permission denied opening /dev/kvm.
@@ -29,23 +44,37 @@ fn printKvmHelp(err: kvm.KvmError) void {
             \\
         , .{}),
         error.DeviceNotFound => std.debug.print(
-            \\error: /dev/kvm not found. Is KVM / nested virtualization enabled?
-            \\
-        , .{}),
+            "error: /dev/kvm not found. Is KVM / nested virtualization enabled?\n",
+            .{},
+        ),
         error.UnsupportedApiVersion => std.debug.print(
-            \\error: unsupported KVM API version (expected {d}).
-            \\
-        , .{kvm.API_VERSION}),
-        else => std.debug.print("error: KVM failed: {s}\n", .{@errorName(err)}),
+            "error: unsupported KVM API version (expected {d}).\n",
+            .{kvm.API_VERSION},
+        ),
+        else => std.debug.print("error: {s}\n", .{@errorName(err)}),
     }
+}
+
+fn nextArg(args: []const []const u8, i: *usize, flag: []const u8) []const u8 {
+    if (i.* + 1 >= args.len) {
+        std.debug.print("error: {s} requires a value\n", .{flag});
+        std.process.exit(1);
+    }
+    i.* += 1;
+    return args[i.*];
 }
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
 
+    var action: Action = .demo;
     var mode: vm_mod.BootMode = .long64;
-    var check_only = false;
+    var elf_path: ?[]const u8 = null;
+    var kernel_path: ?[]const u8 = null;
+    var initrd_path: ?[]const u8 = null;
+    var cmdline: []const u8 = DEFAULT_CMDLINE;
+    var mem_mib: usize = DEFAULT_MEM_MIB;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -54,19 +83,36 @@ pub fn main(init: std.process.Init) !void {
             printUsage();
             return;
         } else if (std.mem.eql(u8, arg, "--check")) {
-            check_only = true;
+            action = .check;
         } else if (std.mem.eql(u8, arg, "--mode")) {
-            if (i + 1 >= args.len) {
-                std.debug.print("error: --mode requires `long64` or `real16`\n", .{});
-                std.process.exit(1);
-            }
-            i += 1;
-            if (std.mem.eql(u8, args[i], "long64")) {
+            const val = nextArg(args, &i, "--mode");
+            action = .demo;
+            if (std.mem.eql(u8, val, "long64")) {
                 mode = .long64;
-            } else if (std.mem.eql(u8, args[i], "real16")) {
+            } else if (std.mem.eql(u8, val, "real16")) {
                 mode = .real16;
             } else {
-                std.debug.print("error: unknown mode `{s}` (expected `long64` or `real16`)\n", .{args[i]});
+                std.debug.print("error: unknown mode `{s}` (expected `long64` or `real16`)\n", .{val});
+                std.process.exit(1);
+            }
+        } else if (std.mem.eql(u8, arg, "--elf")) {
+            elf_path = nextArg(args, &i, "--elf");
+            action = .elf;
+        } else if (std.mem.eql(u8, arg, "--kernel")) {
+            kernel_path = nextArg(args, &i, "--kernel");
+            action = .linux;
+        } else if (std.mem.eql(u8, arg, "--initrd")) {
+            initrd_path = nextArg(args, &i, "--initrd");
+        } else if (std.mem.eql(u8, arg, "--cmdline")) {
+            cmdline = nextArg(args, &i, "--cmdline");
+        } else if (std.mem.eql(u8, arg, "--memory")) {
+            const val = nextArg(args, &i, "--memory");
+            mem_mib = std.fmt.parseInt(usize, val, 10) catch {
+                std.debug.print("error: invalid --memory value `{s}`\n", .{val});
+                std.process.exit(1);
+            };
+            if (mem_mib < 2) {
+                std.debug.print("error: --memory must be at least 2 MiB\n", .{});
                 std.process.exit(1);
             }
         } else {
@@ -76,9 +122,9 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    if (check_only) {
+    if (action == .check) {
         const k = kvm.Kvm.open() catch |err| {
-            printKvmHelp(err);
+            printError(err);
             std.process.exit(1);
         };
         defer k.close();
@@ -97,22 +143,48 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    var microvm = vm_mod.MicroVm.init(DEFAULT_MEM_MIB * 1024 * 1024) catch |err| {
-        printKvmHelp(err);
+    const enable_irqchip = (action == .linux);
+    var microvm = vm_mod.MicroVm.init(mem_mib * 1024 * 1024, enable_irqchip) catch |err| {
+        printError(err);
         std.process.exit(1);
     };
     defer microvm.deinit();
 
-    const stats = microvm.bootDemo(mode) catch |err| {
-        printKvmHelp(err);
+    const stats = switch (action) {
+        .demo => microvm.bootDemo(mode),
+        .elf => blk: {
+            const image = std.Io.Dir.cwd().readFileAlloc(init.io, elf_path.?, arena, .limited(MAX_IMAGE_BYTES)) catch |err| {
+                std.debug.print("error: failed to read `{s}`: {s}\n", .{ elf_path.?, @errorName(err) });
+                std.process.exit(1);
+            };
+            break :blk microvm.bootElf(image);
+        },
+        .linux => blk: {
+            const kernel = std.Io.Dir.cwd().readFileAlloc(init.io, kernel_path.?, arena, .limited(MAX_IMAGE_BYTES)) catch |err| {
+                std.debug.print("error: failed to read kernel `{s}`: {s}\n", .{ kernel_path.?, @errorName(err) });
+                std.process.exit(1);
+            };
+            const initrd: ?[]const u8 = if (initrd_path) |p|
+                std.Io.Dir.cwd().readFileAlloc(init.io, p, arena, .limited(MAX_IMAGE_BYTES)) catch |err| {
+                    std.debug.print("error: failed to read initrd `{s}`: {s}\n", .{ p, @errorName(err) });
+                    std.process.exit(1);
+                }
+            else
+                null;
+            break :blk microvm.bootLinux(kernel, initrd, cmdline);
+        },
+        .check => unreachable,
+    } catch |err| {
+        printError(err);
         std.process.exit(1);
     };
 
     std.debug.print(
-        \\[balloon] mode={s} exit={s} io_exits={d} serial_bytes={d} rip=0x{x} rax=0x{x}
+        \\[balloon] action={s} mem={d}MiB exit={s} io_exits={d} serial_bytes={d} rip=0x{x} rax=0x{x}
         \\
     , .{
-        @tagName(mode),
+        @tagName(action),
+        mem_mib,
         @tagName(stats.exit_reason),
         stats.io_exits,
         stats.serial_bytes,
@@ -123,6 +195,8 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = @import("kvm.zig");
+    _ = @import("elf.zig");
+    _ = @import("linux_boot.zig");
     _ = @import("serial.zig");
     _ = @import("x86_64.zig");
 }
