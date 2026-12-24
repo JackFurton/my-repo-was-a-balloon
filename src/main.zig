@@ -29,9 +29,12 @@ fn printUsage() void {
         \\
         \\Options:
         \\  --initrd <path>      Optional initramfs image (with --kernel)
+        \\  --disk <path>        Attach a raw disk image as virtio-blk (0xd0001000, IRQ 6)
+        \\  --disk-ro            Mount --disk read-only
         \\  --cmdline <string>   Kernel command line (default: "{s}")
         \\  --memory <MiB>       Guest RAM size in MiB (default: {d})
         \\  --balloon <MiB>      Initial virtio-balloon inflate target in MiB (default: 0)
+        \\  --api-sock <path>    UNIX control socket (status, inflate, deflate, set, quit)
         \\
     , .{ DEFAULT_CMDLINE, DEFAULT_MEM_MIB });
 }
@@ -74,6 +77,9 @@ pub fn main(init: std.process.Init) !void {
     var elf_path: ?[]const u8 = null;
     var kernel_path: ?[]const u8 = null;
     var initrd_path: ?[]const u8 = null;
+    var disk_path: ?[]const u8 = null;
+    var disk_ro = false;
+    var api_sock_path: ?[]const u8 = null;
     var cmdline: []const u8 = DEFAULT_CMDLINE;
     var mem_mib: usize = DEFAULT_MEM_MIB;
     var balloon_mib: usize = 0;
@@ -105,6 +111,12 @@ pub fn main(init: std.process.Init) !void {
             action = .linux;
         } else if (std.mem.eql(u8, arg, "--initrd")) {
             initrd_path = nextArg(args, &i, "--initrd");
+        } else if (std.mem.eql(u8, arg, "--disk")) {
+            disk_path = nextArg(args, &i, "--disk");
+        } else if (std.mem.eql(u8, arg, "--disk-ro")) {
+            disk_ro = true;
+        } else if (std.mem.eql(u8, arg, "--api-sock")) {
+            api_sock_path = nextArg(args, &i, "--api-sock");
         } else if (std.mem.eql(u8, arg, "--cmdline")) {
             cmdline = nextArg(args, &i, "--cmdline");
         } else if (std.mem.eql(u8, arg, "--memory")) {
@@ -157,6 +169,20 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
     defer microvm.deinit();
+
+    if (disk_path) |p| {
+        microvm.attachDisk(p, disk_ro) catch |err| {
+            std.debug.print("error: failed to attach disk `{s}`: {s}\n", .{ p, @errorName(err) });
+            std.process.exit(1);
+        };
+    }
+
+    if (api_sock_path) |p| {
+        microvm.attachControlSocket(p) catch |err| {
+            std.debug.print("error: failed to bind control socket `{s}`: {s}\n", .{ p, @errorName(err) });
+            std.process.exit(1);
+        };
+    }
 
     if (balloon_mib > 0) {
         const target_pages: u32 = @intCast((balloon_mib * 1024 * 1024) / 4096);
@@ -214,7 +240,10 @@ test {
     _ = @import("linux_boot.zig");
     _ = @import("serial.zig");
     _ = @import("x86_64.zig");
+    _ = @import("control.zig");
     _ = @import("virtio/queue.zig");
     _ = @import("virtio/mmio.zig");
     _ = @import("virtio/balloon.zig");
+    _ = @import("virtio/blk.zig");
+    _ = @import("virtio/rng.zig");
 }

@@ -32,11 +32,35 @@ Then boot something:
 ./zig-out/bin/balloon --kernel /path/to/vmlinux --initrd /path/to/initrd.cpio.gz --memory 256
 ```
 
+## VirtIO MMIO v2 Devices
+
+| Address | IRQ | Device | Backing |
+|---|---|---|---|
+| `0xD000_0000` | 5 | `virtio-balloon` (`id=5`) | `madvise(MADV_DONTNEED)` reclaim |
+| `0xD000_1000` | 6 | `virtio-blk` (`id=2`) | raw disk image (`--disk`, optional `--disk-ro`) |
+| `0xD000_2000` | 7 | `virtio-rng` (`id=4`) | Linux `getrandom(2)` |
+
+Example Linux cmdline suffix to register all three devices:
+
+```
+virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7
+```
+
+## Live Control Socket (`--api-sock`)
+
+```bash
+echo "status"      | socat - UNIX-CONNECT:/tmp/balloon.sock
+echo "inflate 64"  | socat - UNIX-CONNECT:/tmp/balloon.sock
+echo "deflate 32"  | socat - UNIX-CONNECT:/tmp/balloon.sock
+echo "set 16"      | socat - UNIX-CONNECT:/tmp/balloon.sock
+echo "quit"        | socat - UNIX-CONNECT:/tmp/balloon.sock
+```
+
 ## Roadmap
 
 - [x] **M0**: Zero-libc `/dev/kvm` wrapper, packed x86_64 paging/GDT setup, COM1 UART, 64-bit long-mode & 16-bit real-mode guest execution
 - [x] **M1**: ELF64 loader, Linux `boot_params`/E820/cmdline/initrd setup, CPUID + irqchip/PIT2, COM1 RX FIFO + IRQ4, freestanding Zig test guest
-- [x] **M2 (partial)**: `virtio-mmio` v2 transport, split virtqueue, and namesake **`virtio-balloon`** (`madvise(MADV_DONTNEED)` reclaim)
-- [ ] **M2 (next)**: `virtio-blk`, `virtio-console`, `virtio-rng`, `virtio-net` over TAP
-- [ ] **M3**: Control socket for live balloon inflate/deflate + multi-vCPU SMP
+- [x] **M2**: `virtio-mmio` v2 transport, split virtqueue, **`virtio-balloon`**, **`virtio-blk`**, and **`virtio-rng`**
+- [x] **M3 (partial)**: Non-blocking UNIX domain control socket (`status` / `inflate` / `deflate` / `set` / `quit`)
+- [ ] **M3 (next)**: `virtio-net` over TAP + multi-vCPU SMP
 - [ ] **M4**: Snapshot/restore, `seccomp-bpf` jailer, boot **Duke** inside `balloon`

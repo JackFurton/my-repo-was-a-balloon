@@ -9,9 +9,18 @@ const serial_mod = @import("serial.zig");
 const x86_64 = @import("x86_64.zig");
 const virtio_mmio = @import("virtio/mmio.zig");
 const virtio_balloon = @import("virtio/balloon.zig");
+const virtio_blk = @import("virtio/blk.zig");
+const virtio_rng = @import("virtio/rng.zig");
+const control_mod = @import("control.zig");
 
 pub const BALLOON_MMIO_ADDR: u64 = virtio_mmio.MMIO_BASE_ADDR;
 pub const BALLOON_IRQ: u32 = 5;
+pub const BLK_MMIO_ADDR: u64 = virtio_mmio.MMIO_BASE_ADDR + virtio_mmio.MMIO_STRIDE;
+pub const BLK_IRQ: u32 = 6;
+pub const RNG_MMIO_ADDR: u64 = virtio_mmio.MMIO_BASE_ADDR + 2 * virtio_mmio.MMIO_STRIDE;
+pub const RNG_IRQ: u32 = 7;
+
+const PAGES_PER_MIB: u32 = (1024 * 1024) / 4096;
 
 pub const BootMode = enum {
     long64,
@@ -62,6 +71,13 @@ pub const MicroVm = struct {
     serial: serial_mod.Serial = .{},
     balloon: virtio_balloon.BalloonDevice = .{},
     balloon_mmio: virtio_mmio.MmioTransport(virtio_balloon.BalloonDevice) = undefined,
+    blk: virtio_blk.BlkDevice = .{},
+    blk_mmio: virtio_mmio.MmioTransport(virtio_blk.BlkDevice) = undefined,
+    rng: virtio_rng.RngDevice = .{},
+    rng_mmio: virtio_mmio.MmioTransport(virtio_rng.RngDevice) = undefined,
+    disk_fd: ?linux.fd_t = null,
+    control: ?control_mod.ControlServer = null,
+    quit_requested: bool = false,
     has_irqchip: bool = false,
     interactive_serial: bool = false,
 
@@ -111,10 +127,100 @@ pub const MicroVm = struct {
             BALLOON_MMIO_ADDR,
             BALLOON_IRQ,
         );
+        self.blk_mmio = virtio_mmio.MmioTransport(virtio_blk.BlkDevice).init(
+            &self.blk,
+            BLK_MMIO_ADDR,
+            BLK_IRQ,
+        );
+        self.rng_mmio = virtio_mmio.MmioTransport(virtio_rng.RngDevice).init(
+            &self.rng,
+            RNG_MMIO_ADDR,
+            RNG_IRQ,
+        );
         return self;
     }
 
+    pub fn attachDisk(self: *MicroVm, path: []const u8, read_only: bool) !void {
+        var path_buf: [4096]u8 = undefined;
+        if (path.len == 0 or path.len >= path_buf.len) return error.NameTooLong;
+        @memcpy(path_buf[0..path.len], path);
+        path_buf[path.len] = 0;
+        const path_z: [*:0]const u8 = @ptrCast(&path_buf);
+
+        const flags: linux.O = if (read_only)
+            .{ .ACCMODE = .RDONLY, .CLOEXEC = true }
+        else
+            .{ .ACCMODE = .RDWR, .CLOEXEC = true };
+        const rc = linux.open(path_z, flags, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.FileNotFound;
+        const fd: linux.fd_t = @intCast(rc);
+        errdefer _ = linux.close(fd);
+
+        const end_size = linux.lseek(fd, 0, linux.SEEK.END);
+        self.disk_fd = fd;
+        self.blk.backing = .{ .fd = fd };
+        self.blk.size_bytes = end_size;
+        self.blk.read_only = read_only;
+    }
+
+    pub fn attachControlSocket(self: *MicroVm, path: []const u8) control_mod.SocketError!void {
+        self.control = try control_mod.ControlServer.bind(path);
+    }
+
+    pub fn handleControl(self: *MicroVm, cmd: control_mod.Command, reply_buf: []u8) []const u8 {
+        self.balloon_mmio.device = &self.balloon;
+        switch (cmd) {
+            .status => {
+                return control_mod.formatStatusJson(reply_buf, .{
+                    .mem_mib = self.mem.bytes.len / (1024 * 1024),
+                    .balloon_target_pages = self.balloon.num_pages,
+                    .balloon_actual_pages = self.balloon.actual,
+                    .inflated_pages = self.balloon.inflated_pages,
+                    .deflated_pages = self.balloon.deflated_pages,
+                    .reclaim_calls = self.balloon.reclaim_calls,
+                    .blk_requests = self.blk.requests_served,
+                    .blk_bytes_read = self.blk.bytes_read,
+                    .blk_bytes_written = self.blk.bytes_written,
+                    .rng_bytes = self.rng.bytes_served,
+                    .serial_tx = self.serial.bytes_written,
+                    .serial_rx = self.serial.bytes_read,
+                }) catch "";
+            },
+            .inflate_mib => |mib| {
+                const delta = std.math.mul(u32, mib, PAGES_PER_MIB) catch std.math.maxInt(u32);
+                self.balloon.num_pages +|= delta;
+                self.balloon_mmio.notifyConfigChange();
+                self.pulseIrq(BALLOON_IRQ, true);
+                return std.fmt.bufPrint(reply_buf, "{{\"ok\":true,\"balloon_target_pages\":{d}}}\n", .{self.balloon.num_pages}) catch "";
+            },
+            .deflate_mib => |mib| {
+                const delta = std.math.mul(u32, mib, PAGES_PER_MIB) catch std.math.maxInt(u32);
+                self.balloon.num_pages -|= delta;
+                self.balloon_mmio.notifyConfigChange();
+                self.pulseIrq(BALLOON_IRQ, true);
+                return std.fmt.bufPrint(reply_buf, "{{\"ok\":true,\"balloon_target_pages\":{d}}}\n", .{self.balloon.num_pages}) catch "";
+            },
+            .set_mib => |mib| {
+                self.balloon.num_pages = std.math.mul(u32, mib, PAGES_PER_MIB) catch std.math.maxInt(u32);
+                self.balloon_mmio.notifyConfigChange();
+                self.pulseIrq(BALLOON_IRQ, true);
+                return std.fmt.bufPrint(reply_buf, "{{\"ok\":true,\"balloon_target_pages\":{d}}}\n", .{self.balloon.num_pages}) catch "";
+            },
+            .quit => {
+                self.quit_requested = true;
+                return "{\"ok\":true,\"quitting\":true}\n";
+            },
+        }
+    }
+
+    fn pulseIrq(self: *MicroVm, irq: u32, high: bool) void {
+        if (!self.has_irqchip) return;
+        self.vm.setIrqLine(irq, @intFromBool(high)) catch {};
+    }
+
     pub fn deinit(self: *MicroVm) void {
+        if (self.control) |*ctrl| ctrl.close();
+        if (self.disk_fd) |fd| _ = linux.close(fd);
         self.vcpu.close();
         self.mem.deinit();
         self.vm.close();
@@ -236,8 +342,16 @@ pub const MicroVm = struct {
         var iter: usize = 0;
 
         while (true) : (iter += 1) {
-            if (self.interactive_serial and (iter & 0xFF == 0)) {
-                self.pollHostStdin();
+            if ((iter & 0xFF) == 0) {
+                if (self.interactive_serial) self.pollHostStdin();
+                if (self.control) |*ctrl| ctrl.pollOnce(self);
+                if (self.quit_requested) {
+                    const final_regs = try self.vcpu.getRegs();
+                    stats.serial_bytes = self.serial.bytes_written;
+                    stats.final_rip = final_regs.rip;
+                    stats.final_rax = final_regs.rax;
+                    return stats;
+                }
             }
 
             const run = try self.vcpu.run();
@@ -271,18 +385,33 @@ pub const MicroVm = struct {
                     const mmio = &run.exit.mmio;
                     const len: usize = @intCast(@min(mmio.len, 8));
                     const slice = mmio.data[0..len];
-                    // Point transport at live device field (safe even if MicroVm moved after init).
+
+                    // Rebind device pointers so moving MicroVm by value is always safe.
                     self.balloon_mmio.device = &self.balloon;
+                    self.blk_mmio.device = &self.blk;
+                    self.rng_mmio.device = &self.rng;
+
                     if (self.balloon_mmio.ownsAddr(mmio.phys_addr)) {
                         if (mmio.is_write != 0) {
                             self.balloon_mmio.write(mmio.phys_addr, slice, self.mem.bytes);
                         } else {
                             self.balloon_mmio.read(mmio.phys_addr, slice);
                         }
-                        if (self.has_irqchip) {
-                            const level: u32 = @intFromBool(self.balloon_mmio.irqPending());
-                            self.vm.setIrqLine(BALLOON_IRQ, level) catch {};
+                        self.pulseIrq(BALLOON_IRQ, self.balloon_mmio.irqPending());
+                    } else if (self.blk_mmio.ownsAddr(mmio.phys_addr)) {
+                        if (mmio.is_write != 0) {
+                            self.blk_mmio.write(mmio.phys_addr, slice, self.mem.bytes);
+                        } else {
+                            self.blk_mmio.read(mmio.phys_addr, slice);
                         }
+                        self.pulseIrq(BLK_IRQ, self.blk_mmio.irqPending());
+                    } else if (self.rng_mmio.ownsAddr(mmio.phys_addr)) {
+                        if (mmio.is_write != 0) {
+                            self.rng_mmio.write(mmio.phys_addr, slice, self.mem.bytes);
+                        } else {
+                            self.rng_mmio.read(mmio.phys_addr, slice);
+                        }
+                        self.pulseIrq(RNG_IRQ, self.rng_mmio.irqPending());
                     } else if (mmio.is_write == 0) {
                         @memset(slice, 0);
                     }
