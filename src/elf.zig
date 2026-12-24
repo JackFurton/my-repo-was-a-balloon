@@ -63,9 +63,14 @@ comptime {
     if (@sizeOf(Elf64Phdr) != 56) @compileError("Elf64Phdr must be 56 bytes");
 }
 
-/// Loads all `PT_LOAD` segments of an x86_64 little-endian ELF64 image into
-/// `guest_mem`, zeroing any BSS tail (`p_memsz - p_filesz`).
-pub fn loadElf64(image: []const u8, guest_mem: []u8) ElfError!LoadResult {
+/// Loads an ELF64 image with optional virtual-to-physical rebase for higher-half
+/// kernels (e.g. Limine kernels linked at `0xFFFF_FFFF_8000_0000`).
+pub fn loadElf64WithBase(
+    image: []const u8,
+    guest_mem: []u8,
+    virt_base: u64,
+    phys_base: u64,
+) ElfError!LoadResult {
     if (image.len < @sizeOf(Elf64Ehdr)) return error.TooSmall;
 
     var ehdr: Elf64Ehdr = undefined;
@@ -98,7 +103,13 @@ pub fn loadElf64(image: []const u8, guest_mem: []u8) ElfError!LoadResult {
         const file_end_u64 = std.math.add(u64, phdr.p_offset, phdr.p_filesz) catch return error.InvalidSegmentSize;
         if (file_end_u64 > image.len) return error.InvalidSegmentSize;
 
-        const dest_addr = if (phdr.p_paddr != 0) phdr.p_paddr else phdr.p_vaddr;
+        const dest_addr = if (virt_base != 0 and phdr.p_vaddr >= virt_base)
+            phys_base + (phdr.p_vaddr - virt_base)
+        else if (phdr.p_paddr != 0)
+            phdr.p_paddr
+        else
+            phdr.p_vaddr;
+
         const dest_end_u64 = std.math.add(u64, dest_addr, phdr.p_memsz) catch return error.SegmentOutOfBounds;
         if (dest_end_u64 > guest_mem.len) return error.SegmentOutOfBounds;
 
@@ -127,6 +138,12 @@ pub fn loadElf64(image: []const u8, guest_mem: []u8) ElfError!LoadResult {
         .load_end = load_end,
         .segment_count = segment_count,
     };
+}
+
+/// Loads all `PT_LOAD` segments of an x86_64 little-endian ELF64 image into
+/// `guest_mem`, zeroing any BSS tail (`p_memsz - p_filesz`).
+pub fn loadElf64(image: []const u8, guest_mem: []u8) ElfError!LoadResult {
+    return loadElf64WithBase(image, guest_mem, 0, 0);
 }
 
 fn buildSyntheticElf(buf: []u8, paddr: u64, payload: []const u8, memsz: u64, entry: u64) []const u8 {

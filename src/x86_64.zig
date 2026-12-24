@@ -8,6 +8,8 @@ pub const BOOT_GDT_ADDR: u64 = 0x0000_0500;
 pub const PML4_ADDR: u64 = 0x0000_9000;
 pub const PDPT_ADDR: u64 = 0x0000_A000;
 pub const PD_ADDR: u64 = 0x0000_B000;
+pub const HIGH_PDPT_ADDR: u64 = 0x0000_C000;
+pub const HIGH_PD_ADDR: u64 = 0x0000_D000;
 pub const GUEST_CODE_ADDR: u64 = 0x0001_0000;
 pub const GUEST_STACK_TOP: u64 = 0x0009_0000;
 
@@ -195,6 +197,28 @@ pub fn setupLongMode(mem: []u8, sregs: *kvm.Sregs) void {
     sregs.fs = data_seg;
     sregs.gs = data_seg;
     sregs.ss = data_seg;
+}
+
+/// Extends long-mode paging with Limine's higher-half direct map (HHDM at
+/// `0xFFFF_8000_0000_0000`) and higher-half kernel text mapping
+/// (`0xFFFF_FFFF_8000_0000` -> `kernel_phys_base`).
+pub fn setupLimineLongMode(mem: []u8, sregs: *kvm.Sregs, kernel_phys_base: u64) void {
+    setupLongMode(mem, sregs);
+
+    // PML4[256] -> PDPT_ADDR maps HHDM (0xFFFF_8000_0000_0000 -> phys 0x0, 1 GiB).
+    writeU64(mem, PML4_ADDR + 256 * 8, PageTableEntry.fromAddr(PDPT_ADDR).toU64());
+
+    // PML4[511] -> HIGH_PDPT_ADDR, PDPT[510] -> HIGH_PD_ADDR maps
+    // 0xFFFF_FFFF_8000_0000 -> kernel_phys_base (first 1 GiB via 2 MiB pages).
+    writeU64(mem, PML4_ADDR + 511 * 8, PageTableEntry.fromAddr(HIGH_PDPT_ADDR).toU64());
+    writeU64(mem, HIGH_PDPT_ADDR + 510 * 8, PageTableEntry.fromAddr(HIGH_PD_ADDR).toU64());
+
+    var i: u64 = 0;
+    while (i < 512) : (i += 1) {
+        var entry = PageTableEntry.fromAddr(kernel_phys_base + i * (2 * 1024 * 1024));
+        entry.huge_page = true;
+        writeU64(mem, HIGH_PD_ADDR + i * 8, entry.toU64());
+    }
 }
 
 /// Configures `sregs` for classic 16-bit real mode starting at physical 0x0000.

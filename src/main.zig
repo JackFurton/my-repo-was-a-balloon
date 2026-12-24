@@ -13,6 +13,7 @@ const Action = enum {
     demo,
     elf,
     linux,
+    limine,
     restore,
     check,
 };
@@ -26,6 +27,7 @@ fn printUsage() void {
         \\  balloon --mode <long64|real16>       Boot an M0 built-in guest payload
         \\  balloon --elf <path>                 Boot a freestanding x86_64 ELF64 binary
         \\  balloon --kernel <vmlinux> [opts]    Boot an uncompressed Linux ELF64 kernel
+        \\  balloon --limine <kernel.elf>        Boot a higher-half Limine v6 kernel (e.g. Duke!)
         \\  balloon --check                      Probe /dev/kvm API version and capabilities
         \\  balloon --help                       Show this message
         \\
@@ -34,6 +36,8 @@ fn printUsage() void {
         \\  --disk <path>        Attach a raw disk image as virtio-blk (0xd0001000, IRQ 6)
         \\  --disk-ro            Mount --disk read-only
         \\  --tap <ifname>       Attach a Linux TAP device as virtio-net (0xd0003000, IRQ 8)
+        \\  --cpus <N>           Number of guest vCPUs (1..16, default: 1)
+        \\  --jail               Enable seccomp-bpf syscall allowlist before KVM_RUN
         \\  --save-snapshot <p>  Save VM snapshot on exit (BLNSNAP1 format)
         \\  --load-snapshot <p>  Restore and resume VM from a snapshot file
         \\  --cmdline <string>   Kernel command line (default: "{s}")
@@ -91,6 +95,9 @@ pub fn main(init: std.process.Init) !void {
     var cmdline: []const u8 = DEFAULT_CMDLINE;
     var mem_mib: usize = DEFAULT_MEM_MIB;
     var balloon_mib: usize = 0;
+    var cpu_count: u32 = 1;
+    var enable_jail = false;
+    var limine_path: ?[]const u8 = null;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -114,6 +121,21 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--elf")) {
             elf_path = nextArg(args, &i, "--elf");
             action = .elf;
+        } else if (std.mem.eql(u8, arg, "--limine")) {
+            limine_path = nextArg(args, &i, "--limine");
+            action = .limine;
+        } else if (std.mem.eql(u8, arg, "--cpus")) {
+            const val = nextArg(args, &i, "--cpus");
+            cpu_count = std.fmt.parseInt(u32, val, 10) catch {
+                std.debug.print("error: invalid --cpus value `{s}`\n", .{val});
+                std.process.exit(1);
+            };
+            if (cpu_count == 0 or cpu_count > 16) {
+                std.debug.print("error: --cpus must be between 1 and 16\n", .{});
+                std.process.exit(1);
+            }
+        } else if (std.mem.eql(u8, arg, "--jail")) {
+            enable_jail = true;
         } else if (std.mem.eql(u8, arg, "--kernel")) {
             kernel_path = nextArg(args, &i, "--kernel");
             action = .linux;
@@ -178,7 +200,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    const enable_irqchip = (action == .linux or action == .restore);
+    const enable_irqchip = (action == .linux or action == .limine or action == .restore);
     const effective_mem_bytes: usize = if (action == .restore) blk: {
         const snap_size = snapshot_mod.peekMemSize(load_snap_path.?) catch |err| {
             std.debug.print("error: failed to read snapshot header `{s}`: {s}\n", .{ load_snap_path.?, @errorName(err) });
@@ -191,6 +213,8 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
     defer microvm.deinit();
+    microvm.cpu_count = cpu_count;
+    microvm.enable_jail = enable_jail;
 
     if (disk_path) |p| {
         microvm.attachDisk(p, disk_ro) catch |err| {
@@ -242,6 +266,13 @@ pub fn main(init: std.process.Init) !void {
                 null;
             break :blk microvm.bootLinux(kernel, initrd, cmdline);
         },
+        .limine => blk: {
+            const image = std.Io.Dir.cwd().readFileAlloc(init.io, limine_path.?, arena, .limited(MAX_IMAGE_BYTES)) catch |err| {
+                std.debug.print("error: failed to read Limine kernel `{s}`: {s}\n", .{ limine_path.?, @errorName(err) });
+                std.process.exit(1);
+            };
+            break :blk microvm.bootLimine(image);
+        },
         .restore => microvm.resumeSnapshot(load_snap_path.?),
         .check => unreachable,
     } catch |err| {
@@ -279,6 +310,8 @@ test {
     _ = @import("x86_64.zig");
     _ = @import("control.zig");
     _ = @import("snapshot.zig");
+    _ = @import("seccomp.zig");
+    _ = @import("limine.zig");
     _ = @import("virtio/queue.zig");
     _ = @import("virtio/mmio.zig");
     _ = @import("virtio/balloon.zig");

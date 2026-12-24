@@ -29,7 +29,8 @@ Then boot something:
 ./zig-out/bin/balloon                                      # built-in 64-bit long-mode guest
 ./zig-out/bin/balloon --mode real16                        # built-in 16-bit real-mode guest
 ./zig-out/bin/balloon --elf zig-out/bin/guest-hello.elf    # freestanding Zig ELF64 guest
-./zig-out/bin/balloon --kernel /path/to/vmlinux --initrd /path/to/initrd.cpio.gz --memory 256
+./zig-out/bin/balloon --limine /path/to/duke-kernel.elf --memory 256  # Limine v6 higher-half kernel (Duke!)
+./zig-out/bin/balloon --kernel /path/to/vmlinux --initrd /path/to/initrd.cpio.gz --memory 256 --cpus 2 --jail
 ```
 
 ## VirtIO MMIO v2 Devices
@@ -71,4 +72,4 @@ echo "quit"               | socat - UNIX-CONNECT:/tmp/balloon.sock
 - [x] **M1**: ELF64 loader, Linux `boot_params`/E820/cmdline/initrd setup, CPUID + irqchip/PIT2, COM1 RX FIFO + IRQ4, freestanding Zig test guest
 - [x] **M2**: `virtio-mmio` v2 transport, split virtqueue, **`virtio-balloon`**, **`virtio-blk`**, **`virtio-rng`**, and **`virtio-net`** (TAP)
 - [x] **M3**: Non-blocking UNIX domain control socket (`status` / `inflate` / `deflate` / `set` / `snapshot` / `quit`) + snapshot save/restore (`BLNSNAP1`)
-- [ ] **M4**: Multi-vCPU SMP, `seccomp-bpf` jailer, boot **Duke** (the Java kernel!) inside `balloon`
+- [x] **M4**: Multi-vCPU SMP (`--cpus N`), `seccomp-bpf` allowlist jailer (`--jail`), and **Limine v6 protocol loader** (`--limine`) ready for **Duke**!

@@ -14,6 +14,8 @@ const virtio_rng = @import("virtio/rng.zig");
 const virtio_net = @import("virtio/net.zig");
 const control_mod = @import("control.zig");
 const snapshot_mod = @import("snapshot.zig");
+const limine_mod = @import("limine.zig");
+const seccomp_mod = @import("seccomp.zig");
 
 pub const BALLOON_MMIO_ADDR: u64 = virtio_mmio.MMIO_BASE_ADDR;
 pub const BALLOON_IRQ: u32 = 5;
@@ -86,6 +88,8 @@ pub const MicroVm = struct {
     quit_requested: bool = false,
     has_irqchip: bool = false,
     interactive_serial: bool = false,
+    enable_jail: bool = false,
+    cpu_count: u32 = 1,
 
     pub fn init(mem_size_bytes: usize, enable_irqchip: bool) kvm.KvmError!MicroVm {
         const k = try kvm.Kvm.open();
@@ -354,6 +358,56 @@ pub const MicroVm = struct {
         return self.runLoop();
     }
 
+    /// Loads a higher-half Limine v6 ELF64 kernel (such as **Duke**), patches its
+    /// Limine request magic arrays in place, maps HHDM + higher-half text, and boots it.
+    pub fn bootLimine(self: *MicroVm, kernel_image: []const u8) VmError!RunStats {
+        const loaded = try elf.loadElf64WithBase(
+            kernel_image,
+            self.mem.bytes,
+            limine_mod.DEFAULT_KERNEL_VIRT_BASE,
+            limine_mod.DEFAULT_KERNEL_PHYS_BASE,
+        );
+
+        const kernel_size = loaded.load_end - loaded.load_start;
+        const report = limine_mod.patchRequests(
+            self.mem.bytes,
+            @intCast(loaded.load_start),
+            @intCast(loaded.load_end),
+            .{
+                .mem_size = self.mem.bytes.len,
+                .kernel_phys_base = limine_mod.DEFAULT_KERNEL_PHYS_BASE,
+                .kernel_virt_base = limine_mod.DEFAULT_KERNEL_VIRT_BASE,
+                .kernel_size = kernel_size,
+                .cpu_count = self.cpu_count,
+            },
+        );
+        std.debug.print(
+            \\[balloon] limine scan: base_rev={} hhdm={} memmap={} exec_addr={} fb={} rsdp={} mp={}
+            \\
+        , .{
+            report.found_base_revision,
+            report.found_hhdm,
+            report.found_memmap,
+            report.found_exec_addr,
+            report.found_framebuffer,
+            report.found_rsdp,
+            report.found_mp,
+        });
+
+        var sregs = try self.vcpu.getSregs();
+        x86_64.setupLimineLongMode(self.mem.bytes, &sregs, limine_mod.DEFAULT_KERNEL_PHYS_BASE);
+        try self.vcpu.setSregs(sregs);
+
+        const regs: kvm.Regs = .{
+            .rip = loaded.entry_addr,
+            .rsp = x86_64.GUEST_STACK_TOP,
+        };
+        try self.vcpu.setRegs(regs);
+
+        self.interactive_serial = true;
+        return self.runLoop();
+    }
+
     fn pollHostStdin(self: *MicroVm) void {
         var fds = [_]linux.pollfd{.{
             .fd = linux.STDIN_FILENO,
@@ -383,6 +437,43 @@ pub const MicroVm = struct {
     }
 
     fn runLoop(self: *MicroVm) kvm.KvmError!RunStats {
+        if (self.enable_jail) {
+            seccomp_mod.install() catch return error.IoctlFailed;
+        }
+
+        // Spin up secondary AP vCPUs if --cpus > 1 (requires irqchip/LAPIC).
+        var ap_threads: [15]?std.Thread = @splat(null);
+        var ap_vcpus: [15]?kvm.Vcpu = @splat(null);
+        defer {
+            for (ap_threads) |maybe_t| {
+                if (maybe_t) |t| t.join();
+            }
+            for (ap_vcpus) |maybe_v| {
+                if (maybe_v) |v| v.close();
+            }
+        }
+        if (self.has_irqchip and self.cpu_count > 1) {
+            const extra = @min(self.cpu_count - 1, 15);
+            var idx: u32 = 0;
+            while (idx < extra) : (idx += 1) {
+                const vcpu_id = idx + 1;
+                const ap = self.vm.createVcpu(vcpu_id) catch continue;
+                var cpuid = kvm.CpuidBuffer.init(kvm.MAX_CPUID_ENTRIES);
+                if (self.kvm_handle.getSupportedCpuid(&cpuid)) |nent| {
+                    var j: usize = 0;
+                    while (j < nent) : (j += 1) {
+                        if (cpuid.entries[j].function == 1) {
+                            // Patch initial APIC ID into EBX[31:24].
+                            cpuid.entries[j].ebx = (cpuid.entries[j].ebx & 0x00FF_FFFF) | (vcpu_id << 24);
+                        }
+                    }
+                    ap.setCpuid2(&cpuid) catch {};
+                } else |_| {}
+                ap_vcpus[idx] = ap;
+                ap_threads[idx] = std.Thread.spawn(.{}, apVcpuLoop, .{ self, ap }) catch null;
+            }
+        }
+
         var stats: RunStats = .{ .exit_reason = .unknown };
         var sink: StdoutSink = .{};
         var iter: usize = 0;
@@ -510,6 +601,16 @@ pub const MicroVm = struct {
                     stats.final_rax = final_regs.rax;
                     return stats;
                 },
+            }
+        }
+    }
+
+    fn apVcpuLoop(self: *MicroVm, ap: kvm.Vcpu) void {
+        while (!self.quit_requested) {
+            const run = ap.run() catch return;
+            switch (run.exit_reason) {
+                .hlt, .shutdown, .system_event, .fail_entry, .internal_error => return,
+                else => {},
             }
         }
     }

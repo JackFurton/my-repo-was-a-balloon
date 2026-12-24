@@ -69,6 +69,12 @@ pub const ioctls = struct {
     pub const GET_MSRS = IOWR(0x88, Msrs);
     pub const SET_MSRS = IOW(0x89, Msrs);
     pub const SET_CPUID2 = IOW(0x90, Cpuid2);
+    pub const GET_MP_STATE = IOR(0x98, MpState);
+    pub const SET_MP_STATE = IOW(0x99, MpState);
+};
+
+pub const MpState = extern struct {
+    mp_state: u32 = 0,
 };
 
 pub const Cap = enum(usize) {
@@ -497,6 +503,8 @@ test "KVM ioctl numbers match host linux/kvm.h" {
     try std.testing.expectEqual(@as(u32, 0x4008ae90), ioctls.SET_CPUID2);
     try std.testing.expectEqual(@as(u32, 0xc008ae88), ioctls.GET_MSRS);
     try std.testing.expectEqual(@as(u32, 0x4008ae89), ioctls.SET_MSRS);
+    try std.testing.expectEqual(@as(u32, 0x8004ae98), ioctls.GET_MP_STATE);
+    try std.testing.expectEqual(@as(u32, 0x4004ae99), ioctls.SET_MP_STATE);
 }
 
 test "KVM struct sizes and offsets match host linux/kvm.h" {
