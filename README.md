@@ -36,6 +36,7 @@ Then boot something:
 
 - [x] **M0**: Zero-libc `/dev/kvm` wrapper, packed x86_64 paging/GDT setup, COM1 UART, 64-bit long-mode & 16-bit real-mode guest execution
 - [x] **M1**: ELF64 loader, Linux `boot_params`/E820/cmdline/initrd setup, CPUID + irqchip/PIT2, COM1 RX FIFO + IRQ4, freestanding Zig test guest
-- [ ] **M2**: `virtio-mmio` (`virtio-blk`, `virtio-console`, `virtio-rng`, `virtio-net` over TAP)
-- [ ] **M3**: Live `virtio-balloon` memory inflate/deflate via control socket + multi-vCPU SMP
+- [x] **M2 (partial)**: `virtio-mmio` v2 transport, split virtqueue, and namesake **`virtio-balloon`** (`madvise(MADV_DONTNEED)` reclaim)
+- [ ] **M2 (next)**: `virtio-blk`, `virtio-console`, `virtio-rng`, `virtio-net` over TAP
+- [ ] **M3**: Control socket for live balloon inflate/deflate + multi-vCPU SMP
 - [ ] **M4**: Snapshot/restore, `seccomp-bpf` jailer, boot **Duke** inside `balloon`

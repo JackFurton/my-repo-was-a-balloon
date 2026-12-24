@@ -31,6 +31,7 @@ fn printUsage() void {
         \\  --initrd <path>      Optional initramfs image (with --kernel)
         \\  --cmdline <string>   Kernel command line (default: "{s}")
         \\  --memory <MiB>       Guest RAM size in MiB (default: {d})
+        \\  --balloon <MiB>      Initial virtio-balloon inflate target in MiB (default: 0)
         \\
     , .{ DEFAULT_CMDLINE, DEFAULT_MEM_MIB });
 }
@@ -75,6 +76,7 @@ pub fn main(init: std.process.Init) !void {
     var initrd_path: ?[]const u8 = null;
     var cmdline: []const u8 = DEFAULT_CMDLINE;
     var mem_mib: usize = DEFAULT_MEM_MIB;
+    var balloon_mib: usize = 0;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -115,6 +117,12 @@ pub fn main(init: std.process.Init) !void {
                 std.debug.print("error: --memory must be at least 2 MiB\n", .{});
                 std.process.exit(1);
             }
+        } else if (std.mem.eql(u8, arg, "--balloon")) {
+            const val = nextArg(args, &i, "--balloon");
+            balloon_mib = std.fmt.parseInt(usize, val, 10) catch {
+                std.debug.print("error: invalid --balloon value `{s}`\n", .{val});
+                std.process.exit(1);
+            };
         } else {
             std.debug.print("error: unknown argument `{s}`\n", .{arg});
             printUsage();
@@ -150,6 +158,12 @@ pub fn main(init: std.process.Init) !void {
     };
     defer microvm.deinit();
 
+    if (balloon_mib > 0) {
+        const target_pages: u32 = @intCast((balloon_mib * 1024 * 1024) / 4096);
+        microvm.balloon.num_pages = target_pages;
+        microvm.balloon_mmio.notifyConfigChange();
+    }
+
     const stats = switch (action) {
         .demo => microvm.bootDemo(mode),
         .elf => blk: {
@@ -180,13 +194,14 @@ pub fn main(init: std.process.Init) !void {
     };
 
     std.debug.print(
-        \\[balloon] action={s} mem={d}MiB exit={s} io_exits={d} serial_bytes={d} rip=0x{x} rax=0x{x}
+        \\[balloon] action={s} mem={d}MiB exit={s} io_exits={d} mmio_exits={d} serial_bytes={d} rip=0x{x} rax=0x{x}
         \\
     , .{
         @tagName(action),
         mem_mib,
         @tagName(stats.exit_reason),
         stats.io_exits,
+        stats.mmio_exits,
         stats.serial_bytes,
         stats.final_rip,
         stats.final_rax,
@@ -199,4 +214,7 @@ test {
     _ = @import("linux_boot.zig");
     _ = @import("serial.zig");
     _ = @import("x86_64.zig");
+    _ = @import("virtio/queue.zig");
+    _ = @import("virtio/mmio.zig");
+    _ = @import("virtio/balloon.zig");
 }

@@ -7,6 +7,11 @@ const elf = @import("elf.zig");
 const linux_boot = @import("linux_boot.zig");
 const serial_mod = @import("serial.zig");
 const x86_64 = @import("x86_64.zig");
+const virtio_mmio = @import("virtio/mmio.zig");
+const virtio_balloon = @import("virtio/balloon.zig");
+
+pub const BALLOON_MMIO_ADDR: u64 = virtio_mmio.MMIO_BASE_ADDR;
+pub const BALLOON_IRQ: u32 = 5;
 
 pub const BootMode = enum {
     long64,
@@ -55,6 +60,8 @@ pub const MicroVm = struct {
     vcpu: kvm.Vcpu,
     mem: GuestMemory,
     serial: serial_mod.Serial = .{},
+    balloon: virtio_balloon.BalloonDevice = .{},
+    balloon_mmio: virtio_mmio.MmioTransport(virtio_balloon.BalloonDevice) = undefined,
     has_irqchip: bool = false,
     interactive_serial: bool = false,
 
@@ -92,13 +99,19 @@ pub const MicroVm = struct {
             vcpu.setCpuid2(&cpuid) catch {};
         } else |_| {}
 
-        return .{
+        var self: MicroVm = .{
             .kvm_handle = k,
             .vm = vm,
             .vcpu = vcpu,
             .mem = mem,
             .has_irqchip = enable_irqchip,
         };
+        self.balloon_mmio = virtio_mmio.MmioTransport(virtio_balloon.BalloonDevice).init(
+            &self.balloon,
+            BALLOON_MMIO_ADDR,
+            BALLOON_IRQ,
+        );
+        return self;
     }
 
     pub fn deinit(self: *MicroVm) void {
@@ -255,6 +268,24 @@ pub const MicroVm = struct {
                 },
                 .mmio => {
                     stats.mmio_exits += 1;
+                    const mmio = &run.exit.mmio;
+                    const len: usize = @intCast(@min(mmio.len, 8));
+                    const slice = mmio.data[0..len];
+                    // Point transport at live device field (safe even if MicroVm moved after init).
+                    self.balloon_mmio.device = &self.balloon;
+                    if (self.balloon_mmio.ownsAddr(mmio.phys_addr)) {
+                        if (mmio.is_write != 0) {
+                            self.balloon_mmio.write(mmio.phys_addr, slice, self.mem.bytes);
+                        } else {
+                            self.balloon_mmio.read(mmio.phys_addr, slice);
+                        }
+                        if (self.has_irqchip) {
+                            const level: u32 = @intFromBool(self.balloon_mmio.irqPending());
+                            self.vm.setIrqLine(BALLOON_IRQ, level) catch {};
+                        }
+                    } else if (mmio.is_write == 0) {
+                        @memset(slice, 0);
+                    }
                 },
                 .hlt, .shutdown, .system_event => {
                     const final_regs = try self.vcpu.getRegs();
