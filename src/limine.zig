@@ -3,6 +3,7 @@
 //! Java kernel **Duke** (`who-would-build-a-kernel-in-java`) — inside `balloon`.
 
 const std = @import("std");
+const limine_mp = @import("limine_mp.zig");
 
 // Common Limine request magic words (Limine Protocol Specification).
 pub const MAGIC_0: u64 = 0xc7b1dd30df4c8b88;
@@ -223,14 +224,11 @@ pub fn patchRequests(
     arena.writeU64(rsdp_resp + 0, 0);
     arena.writeU64(rsdp_resp + 8, if (cfg.rsdp_addr != 0) to_virt(cfg.hhdm_offset, cfg.rsdp_addr) else 0);
 
-    // Per Limine v6 spec / Duke `Smp.java`, `limine_mp_response` is:
-    //   +0  u64 revision
-    //   +8  u32 flags
-    //   +12 u32 bsp_lapic_id
-    //   +16 u64 cpu_count
-    //   +24 u64 cpus (HHDM ptr to u64[cpu_count] of HHDM ptrs to limine_mp_info[32])
-    // Return 0 for single-CPU bring-up (and until AP trampoline / goto_address poll loop exists)
-    // so Duke's `Smp.start()` skips AP startup cleanly.
+    // Per Limine v6 spec / Duke `Smp.java`, `limine_mp_response` is emitted via
+    // `limine_mp.writeMpResponse()` at `DEFAULT_MP_RESP_BASE` (clear of `RESPONSE_AREA_ADDR`)
+    // when `cfg.cpu_count > 1`. Keep `MP[RESPONSE] = 0` for `cpu_count <= 1` so single-CPU
+    // Duke bring-up skips AP startup cleanly.
+    var mp_resp_virt: ?u64 = null;
 
     // Scan aligned 8-byte slots in the loaded kernel image.
     const start = (scan_start + 7) & ~@as(usize, 7);
@@ -268,7 +266,20 @@ pub fn patchRequests(
             writeU64At(guest_mem, off + 40, if (cfg.rsdp_addr != 0) to_virt(cfg.hhdm_offset, rsdp_resp) else 0);
             report.found_rsdp = true;
         } else if (id0 == ID_MP[0] and id1 == ID_MP[1]) {
-            writeU64At(guest_mem, off + 40, 0);
+            const resp_ptr = mp_resp_virt orelse blk: {
+                const ptr: u64 = if (cfg.cpu_count > 1) ptr_blk: {
+                    std.debug.assert(arena.cursor <= limine_mp.DEFAULT_MP_RESP_BASE);
+                    const layout = limine_mp.writeMpResponse(guest_mem, .{
+                        .base_addr = limine_mp.DEFAULT_MP_RESP_BASE,
+                        .hhdm_offset = cfg.hhdm_offset,
+                        .cpu_count = cfg.cpu_count,
+                    }) catch break :ptr_blk 0;
+                    break :ptr_blk layout.response_virt;
+                } else 0;
+                mp_resp_virt = ptr;
+                break :blk ptr;
+            };
+            writeU64At(guest_mem, off + 40, resp_ptr);
             report.found_mp = true;
         }
     }
@@ -383,4 +394,29 @@ test "patchRequests without ACPI keeps 3-entry memmap and zeroes RSDP response" 
     const memmap_resp_phys: usize = @intCast(readU64(mem, base + 40) - DEFAULT_HHDM_OFFSET);
     try std.testing.expectEqual(@as(u64, 3), readU64(mem, memmap_resp_phys + 8));
     try std.testing.expectEqual(@as(u64, 0), readU64(mem, base + 48 + 40));
+}
+
+test "patchRequests emits limine_mp_response when cpu_count > 1" {
+    const mem_size = 4 * 1024 * 1024;
+    const mem = try std.testing.allocator.alloc(u8, mem_size);
+    defer std.testing.allocator.free(mem);
+    @memset(mem, 0);
+
+    const base: usize = 0x200000;
+    const mp = [_]u64{ MAGIC_0, MAGIC_1, ID_MP[0], ID_MP[1], 0, 0 };
+    @memcpy(mem[base..][0..48], std.mem.sliceAsBytes(&mp));
+
+    const rep = patchRequests(mem, base, base + 64, .{
+        .mem_size = mem_size,
+        .kernel_phys_base = base,
+        .kernel_size = 0x10000,
+        .cpu_count = 4,
+    });
+    try std.testing.expect(rep.found_mp);
+
+    const mp_resp_virt = readU64(mem, base + 40);
+    try std.testing.expectEqual(DEFAULT_HHDM_OFFSET + limine_mp.DEFAULT_MP_RESP_BASE, mp_resp_virt);
+
+    const mp_resp_phys: usize = @intCast(mp_resp_virt - DEFAULT_HHDM_OFFSET);
+    try std.testing.expectEqual(@as(u64, 4), readU64(mem, mp_resp_phys + 16));
 }

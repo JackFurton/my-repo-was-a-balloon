@@ -20,6 +20,7 @@ const seccomp_mod = @import("seccomp.zig");
 const acpi_mod = @import("acpi.zig");
 const hpet_mod = @import("hpet.zig");
 const termios_mod = @import("termios.zig");
+const mptable_mod = @import("mptable.zig");
 
 pub const BALLOON_MMIO_ADDR: u64 = virtio_mmio.MMIO_BASE_ADDR;
 pub const BALLOON_IRQ: u32 = 5;
@@ -46,7 +47,7 @@ pub const RunStats = struct {
     final_rax: u64 = 0,
 };
 
-pub const VmError = kvm.KvmError || elf.ElfError || linux_boot.BootError || acpi_mod.AcpiError;
+pub const VmError = kvm.KvmError || elf.ElfError || linux_boot.BootError || acpi_mod.AcpiError || mptable_mod.MpError;
 
 pub const IoWakeState = struct {
     io_ready: bool = false,
@@ -419,6 +420,13 @@ pub const MicroVm = struct {
             .initrd_addr = initrd_addr,
             .initrd_size = initrd_size,
         });
+
+        if (self.has_irqchip and self.cpu_count >= 1) {
+            _ = try mptable_mod.writeMpTable(self.mem.bytes, .{
+                .base_addr = mptable_mod.DEFAULT_MP_BASE,
+                .cpu_count = self.cpu_count,
+            });
+        }
 
         var sregs = try self.vcpu.getSregs();
         x86_64.setupLongMode(self.mem.bytes, &sregs);

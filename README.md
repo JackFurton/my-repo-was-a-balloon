@@ -63,12 +63,25 @@ Use the built-in zero-libc `balloon ctl` subcommand (no `socat` needed):
 
 See [docs/linux-demo.md](docs/linux-demo.md) for a full walkthrough of booting Linux + BusyBox with live balloon inflation/deflation (`./scripts/demo-linux-balloon.sh`) and testing Duke.
 
+## Guides & Scripts
+
+- **Persistent Alpine rootfs (`virtio-blk` ext4):** [docs/alpine-rootfs.md](docs/alpine-rootfs.md) and [scripts/make-alpine-rootfs.sh](scripts/make-alpine-rootfs.sh)
+- **VirtIO-balloon kernel & live verification:** [scripts/build-balloon-kernel.sh](scripts/build-balloon-kernel.sh) and [scripts/verify-balloon.sh](scripts/verify-balloon.sh) (the cached Firecracker `vmlinux` already has `CONFIG_VIRTIO_BALLOON=y`!)
+- **Networking (`virtio-net` TAP+NAT):** [docs/networking.md](docs/networking.md) and [scripts/setup-net.sh](scripts/setup-net.sh)
+
 ## Snapshots
 
 ```bash
 ./zig-out/bin/balloon --elf zig-out/bin/guest-hello.elf --save-snapshot vm.snap
 ./zig-out/bin/balloon --load-snapshot vm.snap
 ```
+
+## Additional Modules
+
+- [`src/mptable.zig`](src/mptable.zig) — Intel MP Spec v1.4 table generator (`_MP_` + `PCMP` at `0x0009_FC00`, wired into `bootLinux()`)
+- [`src/limine_mp.zig`](src/limine_mp.zig) — Limine v6 `limine_mp_response` / `limine_mp_info` builder (emitted for `--cpus > 1` in `src/limine.zig`)
+- [`src/snapshot_v2.zig`](src/snapshot_v2.zig) — Snapshots v2 (`BLNSNAP2`) sparse dirty-page format and KVM MSR/IRQCHIP/LAPIC/PIT2 state ABI
+- [`src/irqfd.zig`](src/irqfd.zig) — Pure-Zig `eventfd2`, `KVM_IOEVENTFD`, and `KVM_IRQFD` ABI and registration helpers
 
 ## Roadmap
 

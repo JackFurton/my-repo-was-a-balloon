@@ -390,6 +390,10 @@ test {
     _ = @import("acpi.zig");
     _ = @import("hpet.zig");
     _ = @import("termios.zig");
+    _ = @import("mptable.zig");
+    _ = @import("limine_mp.zig");
+    _ = @import("snapshot_v2.zig");
+    _ = @import("irqfd.zig");
     _ = @import("virtio/queue.zig");
     _ = @import("virtio/mmio.zig");
     _ = @import("virtio/balloon.zig");
