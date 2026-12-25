@@ -226,6 +226,7 @@ pub const MicroVm = struct {
     escape_state: termios_mod.EscapeState = .{},
     enable_jail: bool = false,
     cpu_count: u32 = 1,
+    bsp_cpuid_applied: bool = false,
     io_lock: SpinLock = .{},
 
     pub fn init(mem_size_bytes: usize, enable_irqchip: bool) kvm.KvmError!MicroVm {
@@ -311,6 +312,7 @@ pub const MicroVm = struct {
         const meta = try snapshot_mod.load(path, self.mem.bytes);
         self.balloon.num_pages = meta.balloon_num_pages;
         self.balloon.actual = meta.balloon_actual;
+        self.applyVcpuCpuid(self.vcpu, 0);
         try self.vcpu.setSregs(meta.sregs);
         try self.vcpu.setRegs(meta.regs);
         return self.runLoop();
@@ -432,6 +434,7 @@ pub const MicroVm = struct {
             },
         }
 
+        self.applyVcpuCpuid(self.vcpu, 0);
         try self.vcpu.setSregs(sregs);
         try self.vcpu.setRegs(regs);
 
@@ -444,6 +447,7 @@ pub const MicroVm = struct {
 
         var sregs = try self.vcpu.getSregs();
         x86_64.setupLongMode(self.mem.bytes, &sregs);
+        self.applyVcpuCpuid(self.vcpu, 0);
         try self.vcpu.setSregs(sregs);
 
         const regs: kvm.Regs = .{
@@ -493,6 +497,7 @@ pub const MicroVm = struct {
 
         var sregs = try self.vcpu.getSregs();
         x86_64.setupLongMode(self.mem.bytes, &sregs);
+        self.applyVcpuCpuid(self.vcpu, 0);
         try self.vcpu.setSregs(sregs);
 
         const regs: kvm.Regs = .{
@@ -553,6 +558,7 @@ pub const MicroVm = struct {
 
         var sregs = try self.vcpu.getSregs();
         x86_64.setupLimineLongMode(self.mem.bytes, &sregs, limine_mod.DEFAULT_KERNEL_PHYS_BASE);
+        self.applyVcpuCpuid(self.vcpu, 0);
         try self.vcpu.setSregs(sregs);
 
         const regs: kvm.Regs = .{
@@ -789,9 +795,6 @@ pub const MicroVm = struct {
             seccomp_mod.install() catch return error.IoctlFailed;
         }
 
-        // Apply guest CPUID topology for BSP (vcpu 0) now that cpu_count is finalized.
-        self.applyVcpuCpuid(self.vcpu, 0);
-
         // Spin up secondary AP vCPUs if --cpus > 1 (requires irqchip/LAPIC).
         var ap_stop: bool = false;
         var ap_tids: [15]linux.pid_t = @splat(0);
@@ -951,10 +954,13 @@ pub const MicroVm = struct {
     }
 
     fn applyVcpuCpuid(self: *MicroVm, vcpu: kvm.Vcpu, vcpu_id: u32) void {
+        if (vcpu_id == 0 and self.bsp_cpuid_applied) return;
         var cpuid = kvm.CpuidBuffer.init(kvm.MAX_CPUID_ENTRIES);
         if (self.kvm_handle.getSupportedCpuid(&cpuid)) |nent| {
             patchCpuidTopology(cpuid.entries[0..nent], vcpu_id, self.cpu_count);
-            vcpu.setCpuid2(&cpuid) catch {};
+            if (vcpu.setCpuid2(&cpuid)) |_| {
+                if (vcpu_id == 0) self.bsp_cpuid_applied = true;
+            } else |_| {}
         } else |_| {}
     }
 
