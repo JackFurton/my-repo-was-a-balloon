@@ -22,6 +22,8 @@ zig build
 
 Press `Ctrl-A x` to exit the interactive serial console cleanly and restore your terminal (`Ctrl-A h` for help, `Ctrl-A a` to send a literal `Ctrl-A`), or run `poweroff -f` from inside Linux.
 
+The generated initramfs symlinks the full BusyBox applet set into `/bin` (excluding `init`), mounts `/proc`, `/sys`, `/dev` (`devtmpfs` with `mknod` fallback), `/dev/pts`, `/dev/shm`, and `/tmp`, populates minimal `/etc/{passwd,group,hostname,hosts,resolv.conf}`, and launches a `root@balloon:\w # ` shell with `HOME=/root`, `PATH=/bin:/sbin:/usr/bin:/usr/sbin`, and `TERM=xterm-256color`. If you already have an older cached initrd, run `rm -f .balloon-demo/initramfs.cpio.gz` once before `--fetch` to rebuild it (cached `.balloon-demo/busybox` is reused if present).
+
 Or pass your own images:
 
 ```bash

@@ -102,13 +102,13 @@ check_elf64_image() {
 }
 
 fetch_assets() {
-    require_cmd curl
     require_cmd cpio
     require_cmd gzip
 
     mkdir -p "$WORKDIR" "$(dirname "$KERNEL")" "$(dirname "$INITRD")"
 
     if [[ ! -s "$KERNEL" ]]; then
+        require_cmd curl
         echo "[demo] downloading vmlinux from ${VMLINUX_URL}"
         curl -fL --progress-bar -o "${KERNEL}.tmp" "$VMLINUX_URL"
         mv "${KERNEL}.tmp" "$KERNEL"
@@ -117,36 +117,108 @@ fetch_assets() {
     fi
 
     if [[ ! -s "$INITRD" ]]; then
-        local stage
+        local stage busybox_cache applet_list applet applet_count=0
+        busybox_cache="${WORKDIR}/busybox"
         stage="$(mktemp -d "${WORKDIR}/initrd-stage.XXXXXX")"
         STAGE_DIR="$stage"
         trap '[[ -n "${STAGE_DIR:-}" ]] && rm -rf "$STAGE_DIR"' EXIT
 
-        echo "[demo] downloading static busybox from ${BUSYBOX_URL}"
-        mkdir -p "${stage}/bin" "${stage}/sbin" "${stage}/etc" "${stage}/proc" "${stage}/sys" "${stage}/dev" "${stage}/tmp"
-        curl -fL --progress-bar -o "${stage}/bin/busybox" "$BUSYBOX_URL"
+        mkdir -p \
+            "${stage}/bin" \
+            "${stage}/sbin" \
+            "${stage}/usr/bin" \
+            "${stage}/usr/sbin" \
+            "${stage}/etc" \
+            "${stage}/root" \
+            "${stage}/proc" \
+            "${stage}/sys" \
+            "${stage}/dev/pts" \
+            "${stage}/dev/shm" \
+            "${stage}/tmp"
+
+        if [[ -s "$busybox_cache" ]]; then
+            echo "[demo] using cached busybox: ${busybox_cache}"
+            cp "$busybox_cache" "${stage}/bin/busybox"
+        else
+            require_cmd curl
+            echo "[demo] downloading static busybox from ${BUSYBOX_URL}"
+            curl -fL --progress-bar -o "${stage}/bin/busybox" "$BUSYBOX_URL"
+            chmod +x "${stage}/bin/busybox"
+            cp "${stage}/bin/busybox" "${busybox_cache}.tmp"
+            mv "${busybox_cache}.tmp" "$busybox_cache"
+        fi
         chmod +x "${stage}/bin/busybox"
 
-        # Symlink common applets so ash has tools immediately.
-        for applet in sh ash ls cat echo dd rm mount umount mkdir mknod ps free top dmesg grep awk sed head tail wc uname poweroff reboot sleep setsid cttyhack; do
-            ln -sf busybox "${stage}/bin/${applet}"
-        done
+        # Symlink all BusyBox applets into /bin (excluding busybox itself and
+        # init so we never overwrite /init). Fall back to a minimal set when
+        # cross-building on a host that cannot execute the x86_64 binary.
+        if applet_list="$("${stage}/bin/busybox" --list 2>/dev/null)"; then
+            while IFS= read -r applet; do
+                [[ -z "$applet" || "$applet" == "busybox" || "$applet" == "init" ]] && continue
+                ln -sf busybox "${stage}/bin/${applet}"
+                applet_count=$((applet_count + 1))
+            done <<< "$applet_list"
+            echo "[demo] symlinked ${applet_count} busybox applets into /bin"
+        else
+            echo "[demo] warning: cannot execute busybox on host; symlinking minimal applet set"
+            for applet in sh ash ls cat echo dd rm mount umount mkdir mknod chmod hostname ps free top dmesg grep awk sed head tail wc uname poweroff reboot sleep setsid cttyhack; do
+                ln -sf busybox "${stage}/bin/${applet}"
+            done
+        fi
+
+        # Basic /etc files so whoami, id, ls -l, vi, ps, and top behave cleanly.
+        cat > "${stage}/etc/passwd" <<'EOF'
+root:x:0:0:root:/root:/bin/sh
+nobody:x:65534:65534:nobody:/:/bin/false
+EOF
+        cat > "${stage}/etc/group" <<'EOF'
+root:x:0:
+nogroup:x:65534:
+EOF
+        printf 'balloon\n' > "${stage}/etc/hostname"
+        cat > "${stage}/etc/hosts" <<'EOF'
+127.0.0.1 localhost balloon
+::1       localhost balloon
+EOF
+        printf 'nameserver 1.1.1.1\n' > "${stage}/etc/resolv.conf"
 
         cat > "${stage}/init" <<'INIT_EOF'
 #!/bin/sh
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export HOME=/root
+export TERM=xterm-256color
+export PS1='root@balloon:\w # '
+
 mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
-mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+# Avoid 2>/dev/null before /dev/null is guaranteed to be a char device.
+mount -t devtmpfs devtmpfs /dev || true
 
-if [ ! -c /dev/ttyS0 ]; then
-    mknod -m 660 /dev/ttyS0 c 4 64 2>/dev/null || true
+if [ ! -c /dev/null ]; then
+    rm -f /dev/null
+    mknod -m 666 /dev/null c 1 3 || true
 fi
+if [ ! -c /dev/ttyS0 ]; then
+    rm -f /dev/ttyS0
+    mknod -m 660 /dev/ttyS0 c 4 64 || true
+fi
+
+mkdir -p /dev/pts /dev/shm /tmp /root /etc
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+mount -t tmpfs tmpfs /tmp 2>/dev/null || true
+chmod 1777 /dev/shm /tmp 2>/dev/null || true
+
+hostname -F /etc/hostname 2>/dev/null || hostname balloon 2>/dev/null || true
+cd /root 2>/dev/null || true
 
 echo ""
 echo "=== balloon Linux demo ==="
 uname -a
 free -m
-echo "Tip: check \`free -m\` after running \`inflate 64\` / \`deflate 32\` on the host."
+echo "Try: free -m, top, ps, dmesg, ls /sys/bus/virtio/devices, nproc, vi, ip addr"
+echo "Host balloon: \`inflate 64\` / \`deflate 32\` over --api-sock, then re-run \`free -m\`."
+echo "Exit: poweroff -f (guest) or Ctrl-A x (balloon)."
 echo ""
 
 if [ -x /bin/cttyhack ]; then
