@@ -7,10 +7,12 @@ const vm_mod = @import("vm.zig");
 const snapshot_mod = @import("snapshot.zig");
 const snapshot_v2 = @import("snapshot_v2.zig");
 const ctl_client = @import("ctl_client.zig");
+const config_mod = @import("config.zig");
 const virtio_net = @import("virtio/net.zig");
 
 const DEFAULT_MEM_MIB: usize = 64;
 const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_CONFIG_BYTES: usize = 1 * 1024 * 1024;
 const DEFAULT_CMDLINE: []const u8 = "console=ttyS0 reboot=k panic=1 pci=off";
 
 const Action = enum {
@@ -32,12 +34,14 @@ fn printUsage() void {
         \\  balloon --mode <long64|real16>       Boot an M0 built-in guest payload
         \\  balloon --elf <path>                 Boot a freestanding x86_64 ELF64 binary
         \\  balloon --kernel <vmlinux> [opts]    Boot an uncompressed Linux ELF64 kernel
+        \\  balloon --config <vm.json> [opts]    Load Firecracker-style JSON config (later flags override)
         \\  balloon --limine <kernel.elf>        Boot a higher-half Limine v6 kernel (e.g. Duke!)
         \\  balloon ctl <sock> <command...>      Send a live command to --api-sock and print JSON reply
         \\  balloon --check                      Probe /dev/kvm API version and capabilities
         \\  balloon --help                       Show this message
         \\
         \\Options:
+        \\  --config <path>      Load VM settings from a JSON file (flags after --config override)
         \\  --initrd <path>      Optional initramfs image (with --kernel)
         \\  --disk <path>        Attach a raw disk image as virtio-blk (0xd0001000, IRQ 6)
         \\  --disk-ro            Mount --disk read-only
@@ -181,6 +185,63 @@ pub fn main(init: std.process.Init) !void {
             return;
         } else if (std.mem.eql(u8, arg, "--check")) {
             action = .check;
+        } else if (std.mem.eql(u8, arg, "--config")) {
+            const path = nextArg(args, &i, "--config");
+            const bytes = std.Io.Dir.cwd().readFileAlloc(init.io, path, arena, .limited(MAX_CONFIG_BYTES)) catch |err| {
+                std.debug.print("error: failed to read config `{s}`: {s}\n", .{ path, @errorName(err) });
+                std.process.exit(1);
+            };
+            const parsed = config_mod.parse(arena, bytes) catch |err| {
+                std.debug.print("error: failed to parse config `{s}`: {s}\n", .{ path, @errorName(err) });
+                std.process.exit(1);
+            };
+            const cfg = parsed.value;
+            if (cfg.elf) |v| {
+                elf_path = v;
+                action = .elf;
+            }
+            if (cfg.limine) |v| {
+                limine_path = v;
+                action = .limine;
+            }
+            if (cfg.kernel) |v| {
+                kernel_path = v;
+                action = .linux;
+            }
+            if (cfg.load_snapshot_v2) |v| {
+                load_snap_v2_path = v;
+                action = .restore_v2;
+            }
+            if (cfg.initrd) |v| initrd_path = v;
+            if (cfg.cmdline) |v| cmdline = v;
+            if (cfg.memory_mib) |v| {
+                if (v < 2) {
+                    std.debug.print("error: config memory_mib must be at least 2 MiB\n", .{});
+                    std.process.exit(1);
+                }
+                mem_mib = v;
+            }
+            if (cfg.cpus) |v| {
+                if (v == 0 or v > 16) {
+                    std.debug.print("error: config cpus must be between 1 and 16\n", .{});
+                    std.process.exit(1);
+                }
+                cpu_count = v;
+            }
+            if (cfg.balloon_mib) |v| balloon_mib = v;
+            if (cfg.disk) |v| disk_path = v;
+            if (cfg.disk_ro) |v| disk_ro = v;
+            if (cfg.tap) |v| tap_name = v;
+            if (cfg.mac) |v| {
+                mac_addr = virtio_net.parseMac(v) orelse {
+                    std.debug.print("error: invalid config mac value `{s}` (expected xx:xx:xx:xx:xx:xx)\n", .{v});
+                    std.process.exit(1);
+                };
+            }
+            if (cfg.api_sock) |v| api_sock_path = v;
+            if (cfg.jail) |v| enable_jail = v;
+            if (cfg.save_snapshot_v2) |v| save_snap_v2_path = v;
+            if (cfg.trace_resume) |v| trace_resume = v;
         } else if (std.mem.eql(u8, arg, "--mode")) {
             const val = nextArg(args, &i, "--mode");
             action = .demo;
@@ -417,6 +478,7 @@ test {
     _ = @import("x86_64.zig");
     _ = @import("control.zig");
     _ = @import("ctl_client.zig");
+    _ = @import("config.zig");
     _ = @import("snapshot.zig");
     _ = @import("seccomp.zig");
     _ = @import("limine.zig");

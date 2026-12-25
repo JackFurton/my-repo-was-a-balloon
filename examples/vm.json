@@ -1,0 +1,14 @@
+{
+  "_comment": "Firecracker-style VM config for balloon. Unknown fields are ignored; CLI flags after --config override values here.",
+  "kernel": ".balloon-demo/vmlinux",
+  "disk": ".balloon-demo/alpine-rootfs.ext4",
+  "disk_ro": false,
+  "cmdline": "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw rootwait init=/sbin/init virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:8",
+  "memory_mib": 256,
+  "cpus": 2,
+  "balloon_mib": 0,
+  "mac": "52:54:00:ba:11:01",
+  "api_sock": "/tmp/balloon.sock",
+  "jail": true,
+  "_optional_tap_example": "Run `sudo ./scripts/setup-net.sh up`, then add \"tap\": \"tap0\" or pass `--tap tap0` after `--config`."
+}
