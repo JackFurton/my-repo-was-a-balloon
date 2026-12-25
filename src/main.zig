@@ -49,6 +49,7 @@ fn printUsage() void {
         \\  --load-snapshot <p>     Restore and resume VM from a BLNSNAP1 snapshot file
         \\  --save-snapshot-v2 <p>  Save sparse VM snapshot on exit (BLNSNAP2 format)
         \\  --load-snapshot-v2 <p>  Restore and resume VM from a BLNSNAP2 snapshot file
+        \\  --trace-resume          Print bounded serial/IRQ/MSR resume diagnostics to stderr
         \\  --cmdline <string>      Kernel command line (default: "{s}")
         \\  --memory <MiB>          Guest RAM size in MiB (default: {d})
         \\  --balloon <MiB>         Initial virtio-balloon inflate target in MiB (default: 0)
@@ -169,6 +170,7 @@ pub fn main(init: std.process.Init) !void {
     var balloon_mib: usize = 0;
     var cpu_count: u32 = 1;
     var enable_jail = false;
+    var trace_resume = false;
     var limine_path: ?[]const u8 = null;
 
     var i: usize = 1;
@@ -208,6 +210,8 @@ pub fn main(init: std.process.Init) !void {
             }
         } else if (std.mem.eql(u8, arg, "--jail")) {
             enable_jail = true;
+        } else if (std.mem.eql(u8, arg, "--trace-resume")) {
+            trace_resume = true;
         } else if (std.mem.eql(u8, arg, "--kernel")) {
             kernel_path = nextArg(args, &i, "--kernel");
             action = .linux;
@@ -304,6 +308,7 @@ pub fn main(init: std.process.Init) !void {
     defer microvm.deinit();
     microvm.cpu_count = cpu_count;
     microvm.enable_jail = enable_jail;
+    microvm.trace_resume = trace_resume;
 
     if (disk_path) |p| {
         microvm.attachDisk(p, disk_ro) catch |err| {

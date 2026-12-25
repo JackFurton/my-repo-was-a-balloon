@@ -97,16 +97,57 @@ fn captureGuestMsrs(vcpu: kvm.Vcpu, out: []kvm.MsrEntry) usize {
     return count;
 }
 
-fn restoreGuestMsrs(vcpu: kvm.Vcpu, msrs: []const kvm.MsrEntry) void {
+const MsrRestoreStats = struct {
+    set_ok: usize = 0,
+    set_fail: usize = 0,
+    skipped: usize = 0,
+};
+
+fn restoreGuestMsrs(vcpu: kvm.Vcpu, msrs: []const kvm.MsrEntry, trace: bool) MsrRestoreStats {
+    var stats: MsrRestoreStats = .{};
     for (msrs) |entry| {
         // sregs.apic_base is restored before KVM_SET_LAPIC; avoid overwriting it afterwards.
-        if (entry.index == MSR_IA32_APIC_BASE) continue;
+        if (entry.index == MSR_IA32_APIC_BASE) {
+            stats.skipped += 1;
+            continue;
+        }
         var buf: SingleMsrBuf = .{
             .header = .{ .nmsrs = 1, .pad = 0 },
             .entry = .{ .index = entry.index, .reserved = 0, .data = entry.data },
         };
-        _ = linux.ioctl(vcpu.fd, kvm.ioctls.SET_MSRS, @intFromPtr(&buf));
+        const rc = linux.ioctl(vcpu.fd, kvm.ioctls.SET_MSRS, @intFromPtr(&buf));
+        const err = linux.errno(rc);
+        if (err == .SUCCESS and rc == 1) {
+            stats.set_ok += 1;
+        } else {
+            stats.set_fail += 1;
+            if (trace) {
+                std.debug.print(
+                    "[trace-resume] msr set fail idx=0x{x} val=0x{x} rc={d} errno={s}\n",
+                    .{ entry.index, entry.data, rc, @tagName(err) },
+                );
+            }
+        }
     }
+    return stats;
+}
+
+fn mpStateLabel(mp_state: u32) []const u8 {
+    return switch (@as(kvm.MpStateValue, @fromBackingInt(@intCast(mp_state)))) {
+        .runnable => "runnable",
+        .uninitialized => "uninitialized",
+        .init_received => "init_received",
+        .halted => "halted",
+        .sipi_received => "sipi_received",
+        _ => "unknown",
+    };
+}
+
+fn formatMpState(vcpu: kvm.Vcpu, buf: *[32]u8) []const u8 {
+    const mp = vcpu.getMpState() catch |err| {
+        return std.fmt.bufPrint(buf, "err({s})", .{@errorName(err)}) catch "err";
+    };
+    return std.fmt.bufPrint(buf, "{d}({s})", .{ mp.mp_state, mpStateLabel(mp.mp_state) }) catch "fmt_err";
 }
 
 pub const BootMode = enum {
@@ -392,6 +433,12 @@ pub const MicroVm = struct {
     io_state: IoWakeState = .{},
     has_irqchip: bool = false,
     interactive_serial: bool = false,
+    trace_resume: bool = false,
+    trace_active: bool = false,
+    trace_stdin_count: usize = 0,
+    trace_irq_count: usize = 0,
+    trace_com1_count: usize = 0,
+    trace_run_err_count: usize = 0,
     escape_state: termios_mod.EscapeState = .{},
     enable_jail: bool = false,
     cpu_count: u32 = 1,
@@ -616,7 +663,12 @@ pub const MicroVm = struct {
             }
         }
 
+        var clock_set_ok: ?bool = null;
+        var clock_val: u64 = 0;
+        var clock_saved_flags: u32 = 0;
         if (loaded.clock) |clk| {
+            clock_val = clk.clock;
+            clock_saved_flags = clk.flags;
             // Clear output-only flags (e.g. KVM_CLOCK_TSC_STABLE) so KVM_SET_CLOCK accepts it.
             var set_clk: snapshot_v2.ClockData = .{
                 .clock = clk.clock,
@@ -628,7 +680,9 @@ pub const MicroVm = struct {
                 snapshot_v2.KVM_SET_CLOCK,
                 @intFromPtr(&set_clk),
             );
-            if (linux.errno(clk_rc) != .SUCCESS) {
+            const ok = linux.errno(clk_rc) == .SUCCESS;
+            clock_set_ok = ok;
+            if (!ok) {
                 std.debug.print(
                     "[balloon] warning: KVM_SET_CLOCK failed (errno={s})\n",
                     .{@tagName(linux.errno(clk_rc))},
@@ -636,15 +690,70 @@ pub const MicroVm = struct {
             }
         }
 
-        if (loaded.msr_count > 0) {
-            restoreGuestMsrs(self.vcpu, msrs_buf[0..loaded.msr_count]);
-        }
+        const msr_stats: MsrRestoreStats = if (loaded.msr_count > 0)
+            restoreGuestMsrs(self.vcpu, msrs_buf[0..loaded.msr_count], self.trace_resume)
+        else
+            .{};
         try self.vcpu.setRegs(loaded.regs);
 
         self.balloon.num_pages = loaded.header.balloon_num_pages;
         self.balloon.actual = loaded.header.balloon_actual;
         if (loaded.serial_state) |serial_state| {
             self.serial.setState(serial_state);
+        }
+
+        if (self.trace_resume) {
+            self.trace_active = true;
+            self.trace_stdin_count = 0;
+            self.trace_irq_count = 0;
+            self.trace_com1_count = 0;
+            self.trace_run_err_count = 0;
+            var mp_buf: [32]u8 = undefined;
+            const mp_str = formatMpState(self.vcpu, &mp_buf);
+            std.debug.print(
+                "[trace-resume] serial valid={d} ier=0x{x:0>2} lcr=0x{x:0>2} fcr=0x{x:0>2} irq_asserted={} rx_len={d}\n",
+                .{
+                    @as(u8, if (loaded.serial_state != null) 1 else 0),
+                    self.serial.ier,
+                    self.serial.lcr,
+                    self.serial.fcr,
+                    self.serial.irq_asserted,
+                    self.serial.rx_len,
+                },
+            );
+            if (clock_set_ok) |ok| {
+                std.debug.print(
+                    "[trace-resume] clock={d} saved_flags=0x{x} set_ok={} msrs total={d} ok={d} fail={d} skip={d}\n",
+                    .{
+                        clock_val,
+                        clock_saved_flags,
+                        ok,
+                        loaded.msr_count,
+                        msr_stats.set_ok,
+                        msr_stats.set_fail,
+                        msr_stats.skipped,
+                    },
+                );
+            } else {
+                std.debug.print(
+                    "[trace-resume] clock=none msrs total={d} ok={d} fail={d} skip={d}\n",
+                    .{
+                        loaded.msr_count,
+                        msr_stats.set_ok,
+                        msr_stats.set_fail,
+                        msr_stats.skipped,
+                    },
+                );
+            }
+            std.debug.print(
+                "[trace-resume] rip=0x{x} rflags=0x{x} apic_base=0x{x} mp_state={s}\n",
+                .{
+                    loaded.regs.rip,
+                    loaded.regs.rflags,
+                    loaded.sregs.apic_base,
+                    mp_str,
+                },
+            );
         }
 
         const elapsed_ns = monotonicNs() -| start_ns;
@@ -978,7 +1087,8 @@ pub const MicroVm = struct {
             }
 
             for (buf[0..n_rc]) |b| {
-                switch (self.escape_state.feed(b)) {
+                const action = self.escape_state.feed(b);
+                switch (action) {
                     .none => {},
                     .quit => {
                         @atomicStore(bool, &self.quit_requested, true, .release);
@@ -998,6 +1108,24 @@ pub const MicroVm = struct {
                             break;
                         }
                     },
+                }
+                if (self.trace_active and self.trace_stdin_count < 10) {
+                    self.trace_stdin_count += 1;
+                    var mp_buf: [32]u8 = undefined;
+                    const mp_str = formatMpState(self.vcpu, &mp_buf);
+                    std.debug.print(
+                        "[trace-resume] stdin[{d}] byte=0x{x:0>2} rx_len={d} ier=0x{x:0>2} needsIrq={} eof={} paused={} mp={s}\r\n",
+                        .{
+                            self.trace_stdin_count,
+                            b,
+                            self.serial.rx_len,
+                            self.serial.ier,
+                            self.serial.needsIrq(),
+                            @atomicLoad(bool, &self.io_state.stdin_eof, .acquire),
+                            @atomicLoad(bool, &self.io_state.stdin_paused, .acquire),
+                            mp_str,
+                        },
+                    );
                 }
             }
         }
@@ -1106,9 +1234,48 @@ pub const MicroVm = struct {
 
     fn syncSerialIrq(self: *MicroVm) void {
         if (!self.has_irqchip) return;
-        if (self.serial.takeIrqEdge()) {
-            self.vm.setIrqLine(serial_mod.COM1_IRQ, 1) catch {};
-            self.vm.setIrqLine(serial_mod.COM1_IRQ, 0) catch {};
+        const needs = self.serial.needsIrq();
+        const was_asserted = self.serial.irq_asserted;
+        const edge = self.serial.takeIrqEdge();
+        const trace_this = self.trace_active and self.trace_irq_count < 10 and
+            (edge or self.serial.rx_len > 0 or self.trace_stdin_count > 0);
+        if (edge) {
+            if (trace_this) {
+                const req1: kvm.IrqLevel = .{ .irq = serial_mod.COM1_IRQ, .level = 1 };
+                const req0: kvm.IrqLevel = .{ .irq = serial_mod.COM1_IRQ, .level = 0 };
+                const rc1 = linux.ioctl(self.vm.fd, kvm.ioctls.IRQ_LINE, @intFromPtr(&req1));
+                const rc0 = linux.ioctl(self.vm.fd, kvm.ioctls.IRQ_LINE, @intFromPtr(&req0));
+                self.trace_irq_count += 1;
+                std.debug.print(
+                    "[trace-resume] irq[{d}] edge=true needs={} was={} rx_len={d} ier=0x{x:0>2} rc1={d}({s}) rc0={d}({s})\r\n",
+                    .{
+                        self.trace_irq_count,
+                        needs,
+                        was_asserted,
+                        self.serial.rx_len,
+                        self.serial.ier,
+                        rc1,
+                        @tagName(linux.errno(rc1)),
+                        rc0,
+                        @tagName(linux.errno(rc0)),
+                    },
+                );
+            } else {
+                self.vm.setIrqLine(serial_mod.COM1_IRQ, 1) catch {};
+                self.vm.setIrqLine(serial_mod.COM1_IRQ, 0) catch {};
+            }
+        } else if (trace_this) {
+            self.trace_irq_count += 1;
+            std.debug.print(
+                "[trace-resume] irq[{d}] edge=false needs={} was={} rx_len={d} ier=0x{x:0>2}\r\n",
+                .{
+                    self.trace_irq_count,
+                    needs,
+                    was_asserted,
+                    self.serial.rx_len,
+                    self.serial.ier,
+                },
+            );
         }
     }
 
@@ -1122,6 +1289,17 @@ pub const MicroVm = struct {
         const pid = linux.getpid();
         const vcpu_tid = linux.gettid();
         self.io_state.reset(pid, vcpu_tid);
+        if (self.trace_active) {
+            std.debug.print(
+                "[trace-resume] runLoop enter stdin_eof={} stdin_paused={} rx_len={d} interactive={}\r\n",
+                .{
+                    @atomicLoad(bool, &self.io_state.stdin_eof, .acquire),
+                    @atomicLoad(bool, &self.io_state.stdin_paused, .acquire),
+                    self.serial.rx_len,
+                    self.interactive_serial,
+                },
+            );
+        }
         const need_io_poller = self.interactive_serial or self.control != null or self.net.tap_fd != null;
         const has_aps = self.has_irqchip and self.cpu_count > 1;
         const need_sigusr1 = need_io_poller or has_aps;
@@ -1241,7 +1419,16 @@ pub const MicroVm = struct {
             if (self.io_state.isReady()) continue;
 
             const run = self.vcpu.run() catch |err| switch (err) {
-                error.Interrupted, error.Again => continue,
+                error.Interrupted, error.Again => {
+                    if (self.trace_active and self.trace_run_err_count < 5) {
+                        self.trace_run_err_count += 1;
+                        std.debug.print(
+                            "[trace-resume] kvm_run[{d}] err={s} iter={d}\r\n",
+                            .{ self.trace_run_err_count, @errorName(err), iter },
+                        );
+                    }
+                    continue;
+                },
                 else => return err,
             };
             stats.exit_reason = run.exit_reason;
@@ -1340,12 +1527,40 @@ pub const MicroVm = struct {
             switch (io.direction) {
                 .in => {
                     self.serial.handleIn(io.port, data);
+                    if (self.trace_active and self.trace_com1_count < 10) {
+                        self.trace_com1_count += 1;
+                        std.debug.print(
+                            "[trace-resume] com1[{d}] port=0x{x:0>3} dir=in byte=0x{x:0>2} rx_len={d} ier=0x{x:0>2}\r\n",
+                            .{
+                                self.trace_com1_count,
+                                io.port,
+                                if (data.len > 0) data[0] else 0,
+                                self.serial.rx_len,
+                                self.serial.ier,
+                            },
+                        );
+                    }
                     if (@atomicLoad(bool, &self.io_state.stdin_paused, .acquire) and !self.serial.isRxFull()) {
                         @atomicStore(bool, &self.io_state.stdin_paused, false, .release);
                         @atomicStore(bool, &self.io_state.io_ready, true, .seq_cst);
                     }
                 },
-                .out => self.serial.handleOut(io.port, data, sink),
+                .out => {
+                    if (self.trace_active and self.trace_com1_count < 10) {
+                        self.trace_com1_count += 1;
+                        std.debug.print(
+                            "[trace-resume] com1[{d}] port=0x{x:0>3} dir=out byte=0x{x:0>2} rx_len={d} ier=0x{x:0>2}\r\n",
+                            .{
+                                self.trace_com1_count,
+                                io.port,
+                                if (data.len > 0) data[0] else 0,
+                                self.serial.rx_len,
+                                self.serial.ier,
+                            },
+                        );
+                    }
+                    self.serial.handleOut(io.port, data, sink);
+                },
                 _ => {},
             }
             self.syncSerialIrq();
