@@ -44,6 +44,10 @@ pub const Serial = struct {
         return port >= COM1_BASE and port <= COM1_END;
     }
 
+    pub fn isRxFull(self: *const Serial) bool {
+        return self.rx_len >= RX_FIFO_CAP;
+    }
+
     /// Enqueues an incoming byte from host stdin into the RX FIFO.
     /// Returns false if the FIFO is full.
     pub fn enqueueRx(self: *Serial, byte: u8) bool {

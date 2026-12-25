@@ -47,6 +47,56 @@ pub const RunStats = struct {
 
 pub const VmError = kvm.KvmError || elf.ElfError || linux_boot.BootError || acpi_mod.AcpiError;
 
+pub const IoWakeState = struct {
+    io_ready: bool = false,
+    io_stop: bool = false,
+    stdin_eof: bool = false,
+    stdin_paused: bool = false,
+    pid: linux.pid_t = 0,
+    vcpu_tid: linux.pid_t = 0,
+
+    pub fn reset(self: *IoWakeState, pid: linux.pid_t, vcpu_tid: linux.pid_t) void {
+        @atomicStore(bool, &self.io_ready, false, .seq_cst);
+        @atomicStore(bool, &self.io_stop, false, .seq_cst);
+        @atomicStore(bool, &self.stdin_eof, false, .seq_cst);
+        @atomicStore(bool, &self.stdin_paused, false, .seq_cst);
+        @atomicStore(linux.pid_t, &self.pid, pid, .release);
+        @atomicStore(linux.pid_t, &self.vcpu_tid, vcpu_tid, .release);
+    }
+
+    pub fn requestWake(self: *IoWakeState, immediate_exit: *u8) void {
+        @atomicStore(bool, &self.io_ready, true, .seq_cst);
+        @atomicStore(u8, immediate_exit, 1, .seq_cst);
+        const pid = @atomicLoad(linux.pid_t, &self.pid, .acquire);
+        const tid = @atomicLoad(linux.pid_t, &self.vcpu_tid, .acquire);
+        if (pid > 0 and tid > 0) {
+            _ = linux.tgkill(pid, tid, .USR1);
+        }
+    }
+
+    pub fn consumeReady(self: *IoWakeState) bool {
+        return @atomicRmw(bool, &self.io_ready, .Xchg, false, .seq_cst);
+    }
+
+    pub fn isReady(self: *IoWakeState) bool {
+        return @atomicLoad(bool, &self.io_ready, .seq_cst);
+    }
+};
+
+const PollerAction = enum {
+    none,
+    wake,
+    stdin_closed,
+};
+
+fn classifyStdinRevents(revents: i16) PollerAction {
+    if (revents & linux.POLL.IN != 0) return .wake;
+    if (revents & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0) return .stdin_closed;
+    return .none;
+}
+
+fn sigusr1Handler(_: linux.SIG) callconv(.c) void {}
+
 const StdoutSink = struct {
     pub fn writeByte(_: *@This(), byte: u8) void {
         var b = [1]u8{byte};
@@ -90,6 +140,7 @@ pub const MicroVm = struct {
     disk_fd: ?linux.fd_t = null,
     control: ?control_mod.ControlServer = null,
     quit_requested: bool = false,
+    io_state: IoWakeState = .{},
     has_irqchip: bool = false,
     interactive_serial: bool = false,
     escape_state: termios_mod.EscapeState = .{},
@@ -261,7 +312,7 @@ pub const MicroVm = struct {
                 return std.fmt.bufPrint(reply_buf, "{{\"ok\":true,\"snapshot\":\"{s}\"}}\n", .{path}) catch "";
             },
             .quit => {
-                self.quit_requested = true;
+                @atomicStore(bool, &self.quit_requested, true, .release);
                 return "{\"ok\":true,\"quitting\":true}\n";
             },
         }
@@ -442,37 +493,141 @@ pub const MicroVm = struct {
     }
 
     fn pollHostStdin(self: *MicroVm) void {
-        var fds = [_]linux.pollfd{.{
-            .fd = linux.STDIN_FILENO,
-            .events = linux.POLL.IN,
-            .revents = 0,
-        }};
-        const rc = linux.poll(&fds, 1, 0);
-        if (linux.errno(rc) != .SUCCESS or rc == 0) return;
-        if (fds[0].revents & linux.POLL.IN == 0) return;
+        if (@atomicLoad(bool, &self.io_state.stdin_eof, .acquire)) return;
+        if (@atomicLoad(bool, &self.io_state.stdin_paused, .acquire)) return;
 
-        var buf: [64]u8 = undefined;
-        const n_rc = linux.read(linux.STDIN_FILENO, &buf, buf.len);
-        if (linux.errno(n_rc) != .SUCCESS or n_rc == 0) return;
+        var drained: usize = 0;
+        while (drained < 4) : (drained += 1) {
+            if (self.serial.isRxFull()) {
+                @atomicStore(bool, &self.io_state.stdin_paused, true, .release);
+                break;
+            }
+            var fds = [_]linux.pollfd{.{
+                .fd = linux.STDIN_FILENO,
+                .events = linux.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = linux.poll(&fds, 1, 0);
+            const poll_err = linux.errno(rc);
+            if (poll_err == .INTR) continue;
+            if (poll_err != .SUCCESS or rc == 0) break;
 
-        for (buf[0..n_rc]) |b| {
-            switch (self.escape_state.feed(b)) {
-                .none => {},
-                .quit => {
-                    self.quit_requested = true;
+            switch (classifyStdinRevents(fds[0].revents)) {
+                .wake => {},
+                .stdin_closed => {
+                    @atomicStore(bool, &self.io_state.stdin_eof, true, .release);
                     break;
                 },
-                .help => writeAll(linux.STDERR_FILENO, termios_mod.ESCAPE_HELP),
-                .forward_one => |out| {
-                    if (!self.serial.enqueueRx(out)) break;
-                },
-                .forward_two => |pair| {
-                    if (!self.serial.enqueueRx(pair[0])) break;
-                    if (!self.serial.enqueueRx(pair[1])) break;
-                },
+                .none => break,
+            }
+
+            var buf: [64]u8 = undefined;
+            const n_rc = linux.read(linux.STDIN_FILENO, &buf, buf.len);
+            const read_err = linux.errno(n_rc);
+            if (read_err == .INTR) continue;
+            if (read_err == .AGAIN) break;
+            if (read_err != .SUCCESS or n_rc == 0) {
+                @atomicStore(bool, &self.io_state.stdin_eof, true, .release);
+                break;
+            }
+
+            for (buf[0..n_rc]) |b| {
+                switch (self.escape_state.feed(b)) {
+                    .none => {},
+                    .quit => {
+                        @atomicStore(bool, &self.quit_requested, true, .release);
+                        self.syncSerialIrq();
+                        return;
+                    },
+                    .help => writeAll(linux.STDERR_FILENO, termios_mod.ESCAPE_HELP),
+                    .forward_one => |out| {
+                        if (!self.serial.enqueueRx(out)) {
+                            @atomicStore(bool, &self.io_state.stdin_paused, true, .release);
+                            break;
+                        }
+                    },
+                    .forward_two => |pair| {
+                        if (!self.serial.enqueueRx(pair[0]) or !self.serial.enqueueRx(pair[1])) {
+                            @atomicStore(bool, &self.io_state.stdin_paused, true, .release);
+                            break;
+                        }
+                    },
+                }
             }
         }
         self.syncSerialIrq();
+    }
+
+    fn pollControl(self: *MicroVm, ctrl: *control_mod.ControlServer) void {
+        var i: usize = 0;
+        while (i < 16 and !@atomicLoad(bool, &self.quit_requested, .acquire)) : (i += 1) {
+            var fds = [_]linux.pollfd{.{
+                .fd = ctrl.fd,
+                .events = linux.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = linux.poll(&fds, 1, 0);
+            const err = linux.errno(rc);
+            if (err == .INTR) continue;
+            if (err != .SUCCESS or rc == 0) break;
+            if (fds[0].revents & linux.POLL.IN == 0) break;
+            ctrl.pollOnce(self);
+        }
+    }
+
+    fn ioPollerLoop(self: *MicroVm) void {
+        const ctrl_fd: linux.fd_t = if (self.control) |ctrl| ctrl.fd else -1;
+        const watch_stdin = self.interactive_serial;
+
+        while (!@atomicLoad(bool, &self.io_state.io_stop, .acquire)) {
+            if (self.io_state.isReady()) {
+                var dummy: [1]linux.pollfd = undefined;
+                _ = linux.poll(&dummy, 0, 1);
+                continue;
+            }
+
+            const stdin_active = watch_stdin and
+                !@atomicLoad(bool, &self.io_state.stdin_eof, .acquire) and
+                !@atomicLoad(bool, &self.io_state.stdin_paused, .acquire);
+
+            var fds = [_]linux.pollfd{
+                .{
+                    .fd = if (stdin_active) linux.STDIN_FILENO else -1,
+                    .events = linux.POLL.IN,
+                    .revents = 0,
+                },
+                .{
+                    .fd = ctrl_fd,
+                    .events = linux.POLL.IN,
+                    .revents = 0,
+                },
+            };
+
+            if (fds[0].fd < 0 and fds[1].fd < 0) {
+                _ = linux.poll(&fds, 0, 50);
+                continue;
+            }
+
+            const rc = linux.poll(&fds, fds.len, 50);
+            const err = linux.errno(rc);
+            if (err != .SUCCESS or rc == 0) continue;
+
+            var should_wake = false;
+            if (fds[0].fd >= 0) {
+                switch (classifyStdinRevents(fds[0].revents)) {
+                    .wake => should_wake = true,
+                    .stdin_closed => @atomicStore(bool, &self.io_state.stdin_eof, true, .release),
+                    .none => {},
+                }
+            }
+            if (fds[1].fd >= 0 and (fds[1].revents & linux.POLL.IN != 0)) {
+                should_wake = true;
+            }
+
+            if (should_wake) {
+                self.io_state.requestWake(&self.vcpu.runState().immediate_exit);
+            }
+        }
     }
 
     fn syncSerialIrq(self: *MicroVm) void {
@@ -489,6 +644,27 @@ pub const MicroVm = struct {
         }
         var raw_guard = if (self.interactive_serial) termios_mod.enableRawMode(linux.STDIN_FILENO) else null;
         defer if (raw_guard) |*g| g.restore();
+
+        const pid = linux.getpid();
+        const vcpu_tid = linux.gettid();
+        self.io_state.reset(pid, vcpu_tid);
+        const need_io_poller = self.interactive_serial or self.control != null;
+
+        // Install a no-op SIGUSR1 handler (without SA_RESTART) so the host I/O poller
+        // can interrupt an idle `hlt` inside KVM_RUN immediately.
+        var old_sigusr1: linux.Sigaction = undefined;
+        var sigusr1_installed = false;
+        if (need_io_poller) {
+            const act: linux.Sigaction = .{
+                .handler = .{ .handler = sigusr1Handler },
+                .mask = linux.sigemptyset(),
+                .flags = 0,
+            };
+            sigusr1_installed = linux.errno(linux.sigaction(.USR1, &act, &old_sigusr1)) == .SUCCESS;
+        }
+        defer if (sigusr1_installed) {
+            _ = linux.sigaction(.USR1, &old_sigusr1, null);
+        };
 
         if (self.enable_jail) {
             seccomp_mod.install() catch return error.IoctlFailed;
@@ -527,14 +703,29 @@ pub const MicroVm = struct {
             }
         }
 
+        const io_thread: ?std.Thread = if (need_io_poller)
+            std.Thread.spawn(.{}, ioPollerLoop, .{self}) catch null
+        else
+            null;
+        defer {
+            @atomicStore(bool, &self.io_state.io_stop, true, .release);
+            if (io_thread) |t| t.join();
+        }
+
         var stats: RunStats = .{ .exit_reason = .unknown };
         var sink: StdoutSink = .{};
         var iter: usize = 0;
 
         while (true) : (iter += 1) {
-            if ((iter & 0xFF) == 0) {
+            // Clear immediate_exit BEFORE checking io_ready so a concurrent poller wakeup
+            // is never lost (either io_ready is observed below or KVM_RUN sees immediate_exit=1 / EINTR).
+            @atomicStore(u8, &self.vcpu.runState().immediate_exit, 0, .seq_cst);
+
+            if (iter == 0 or self.io_state.consumeReady()) {
                 if (self.interactive_serial) self.pollHostStdin();
-                if (self.control) |*ctrl| ctrl.pollOnce(self);
+                if (self.control) |*ctrl| self.pollControl(ctrl);
+            }
+            if ((iter & 0xFF) == 0) {
                 if (self.net.tap_fd != null or self.net.lb_len > 0) {
                     self.net_mmio.device = &self.net;
                     if (self.net.drainRx(&self.net_mmio.queues[virtio_net.NetDevice.QUEUE_RX], self.mem.bytes)) {
@@ -542,16 +733,20 @@ pub const MicroVm = struct {
                         self.pulseIrq(NET_IRQ, true);
                     }
                 }
-                if (self.quit_requested) {
-                    const final_regs = try self.vcpu.getRegs();
-                    stats.serial_bytes = self.serial.bytes_written;
-                    stats.final_rip = final_regs.rip;
-                    stats.final_rax = final_regs.rax;
-                    return stats;
-                }
             }
+            if (@atomicLoad(bool, &self.quit_requested, .acquire)) {
+                const final_regs = try self.vcpu.getRegs();
+                stats.serial_bytes = self.serial.bytes_written;
+                stats.final_rip = final_regs.rip;
+                stats.final_rax = final_regs.rax;
+                return stats;
+            }
+            if (self.io_state.isReady()) continue;
 
-            const run = try self.vcpu.run();
+            const run = self.vcpu.run() catch |err| switch (err) {
+                error.Interrupted => continue,
+                else => return err,
+            };
             stats.exit_reason = run.exit_reason;
 
             switch (run.exit_reason) {
@@ -561,7 +756,13 @@ pub const MicroVm = struct {
                     const data = self.vcpu.ioData(io);
                     if (serial_mod.Serial.ownsPort(io.port)) {
                         switch (io.direction) {
-                            .in => self.serial.handleIn(io.port, data),
+                            .in => {
+                                self.serial.handleIn(io.port, data);
+                                if (@atomicLoad(bool, &self.io_state.stdin_paused, .acquire) and !self.serial.isRxFull()) {
+                                    @atomicStore(bool, &self.io_state.stdin_paused, false, .release);
+                                    @atomicStore(bool, &self.io_state.io_ready, true, .seq_cst);
+                                }
+                            },
                             .out => self.serial.handleOut(io.port, data, &sink),
                             _ => {},
                         }
@@ -668,8 +869,11 @@ pub const MicroVm = struct {
     }
 
     fn apVcpuLoop(self: *MicroVm, ap: kvm.Vcpu) void {
-        while (!self.quit_requested) {
-            const run = ap.run() catch return;
+        while (!@atomicLoad(bool, &self.quit_requested, .acquire)) {
+            const run = ap.run() catch |err| switch (err) {
+                error.Interrupted => continue,
+                else => return,
+            };
             switch (run.exit_reason) {
                 .hlt, .shutdown, .system_event, .fail_entry, .internal_error => return,
                 else => {},
@@ -677,3 +881,28 @@ pub const MicroVm = struct {
         }
     }
 };
+
+test "IoWakeState sets io_ready and immediate_exit atomically and consumes once" {
+    var state: IoWakeState = .{};
+    var immediate_exit: u8 = 0;
+
+    state.reset(0, 0);
+    try std.testing.expect(!state.isReady());
+    try std.testing.expect(!state.consumeReady());
+
+    state.requestWake(&immediate_exit);
+    try std.testing.expectEqual(@as(u8, 1), immediate_exit);
+    try std.testing.expect(state.isReady());
+    try std.testing.expect(state.consumeReady());
+    try std.testing.expect(!state.isReady());
+    try std.testing.expect(!state.consumeReady());
+}
+
+test "classifyStdinRevents handles POLLIN, EOF/HUP, and combined flags" {
+    try std.testing.expectEqual(PollerAction.wake, classifyStdinRevents(linux.POLL.IN));
+    try std.testing.expectEqual(PollerAction.wake, classifyStdinRevents(linux.POLL.IN | linux.POLL.HUP));
+    try std.testing.expectEqual(PollerAction.stdin_closed, classifyStdinRevents(linux.POLL.HUP));
+    try std.testing.expectEqual(PollerAction.stdin_closed, classifyStdinRevents(linux.POLL.ERR));
+    try std.testing.expectEqual(PollerAction.stdin_closed, classifyStdinRevents(linux.POLL.NVAL));
+    try std.testing.expectEqual(PollerAction.none, classifyStdinRevents(0));
+}

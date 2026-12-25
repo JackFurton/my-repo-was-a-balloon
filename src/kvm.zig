@@ -287,6 +287,7 @@ pub const KvmError = error{
     PermissionDenied,
     DeviceNotFound,
     UnsupportedApiVersion,
+    Interrupted,
     IoctlFailed,
     MmapFailed,
     UnexpectedErrno,
@@ -298,6 +299,7 @@ fn checkSyscall(rc: usize) KvmError!usize {
         .SUCCESS => rc,
         .ACCES, .PERM => error.PermissionDenied,
         .NOENT, .NODEV => error.DeviceNotFound,
+        .INTR => error.Interrupted,
         .NOMEM => error.MmapFailed,
         else => error.IoctlFailed,
     };
@@ -536,4 +538,14 @@ test "KVM struct sizes and offsets match host linux/kvm.h" {
     try std.testing.expectEqual(@as(usize, 248), @offsetOf(Sregs, "cr4"));
     try std.testing.expectEqual(@as(usize, 264), @offsetOf(Sregs, "efer"));
     try std.testing.expectEqual(@as(usize, 280), @offsetOf(Sregs, "interrupt_bitmap"));
+}
+
+test "checkSyscall maps EINTR to error.Interrupted" {
+    const eintr_rc: usize = @bitCast(-@as(isize, @intCast(@backingInt(linux.E.INTR))));
+    try std.testing.expectError(error.Interrupted, checkSyscall(eintr_rc));
+
+    const eacces_rc: usize = @bitCast(-@as(isize, @intCast(@backingInt(linux.E.ACCES))));
+    try std.testing.expectError(error.PermissionDenied, checkSyscall(eacces_rc));
+
+    try std.testing.expectEqual(@as(usize, 42), try checkSyscall(42));
 }

@@ -364,6 +364,7 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = @import("kvm.zig");
+    _ = @import("vm.zig");
     _ = @import("elf.zig");
     _ = @import("linux_boot.zig");
     _ = @import("serial.zig");
