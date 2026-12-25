@@ -101,7 +101,10 @@ run_case() {
     set +e
     (
         sleep 2
-        cat <<EOF
+        while IFS= read -r line; do
+            printf '%s\n' "${line}"
+            sleep 0.3
+        done <<EOF
 mount -t proc proc /proc 2>/dev/null || true
 echo "BENCH_WRITE_START"
 dd if=/dev/zero of=/bench.bin bs=${BS} count=${SIZE_MIB} conv=fsync 2>&1
