@@ -22,16 +22,27 @@ const LSR_DR: u8 = 0x01; // Data Ready (RX byte available)
 const LSR_THRE: u8 = 0x20; // Transmit Holding Register Empty
 const LSR_TEMT: u8 = 0x40; // Transmitter Empty
 
+const FCR_ENABLE: u8 = 0x01;
+const FCR_CLEAR_RX: u8 = 0x02;
+const FCR_CLEAR_TX: u8 = 0x04;
+
+const IIR_NO_INT: u8 = 0x01;
+const IIR_THRE: u8 = 0x02;
+const IIR_RDA: u8 = 0x04;
+const IIR_FIFO_ENABLED: u8 = 0xC0;
+
 const RX_FIFO_CAP: usize = 256;
 
 pub const Serial = struct {
     ier: u8 = 0,
+    fcr: u8 = 0,
     lcr: u8 = 0,
     mcr: u8 = 0,
     scr: u8 = 0,
     dll: u8 = 0,
     dlm: u8 = 0,
     thre_pending: bool = false,
+    irq_asserted: bool = false,
     bytes_written: usize = 0,
     bytes_read: usize = 0,
 
@@ -74,14 +85,24 @@ pub const Serial = struct {
         return rx_irq or tx_irq;
     }
 
+    /// Returns true only on a false -> true transition of `needsIrq()`, latching the
+    /// asserted state so callers do not pulse IRQ4 redundantly on every COM1 I/O exit.
+    pub fn takeIrqEdge(self: *Serial) bool {
+        const pending = self.needsIrq();
+        const rising = pending and !self.irq_asserted;
+        self.irq_asserted = pending;
+        return rising;
+    }
+
     fn iirValue(self: *const Serial) u8 {
+        const fifo_bits: u8 = if (self.fcr & FCR_ENABLE != 0) IIR_FIFO_ENABLED else 0;
         if ((self.ier & IER_RX_READY != 0) and (self.rx_len > 0)) {
-            return 0x04; // Received Data Available
+            return fifo_bits | IIR_RDA; // Received Data Available
         }
         if ((self.ier & IER_TX_EMPTY != 0) and self.thre_pending) {
-            return 0x02; // Transmitter Holding Register Empty
+            return fifo_bits | IIR_THRE; // Transmitter Holding Register Empty
         }
-        return 0x01; // No interrupt pending
+        return fifo_bits | IIR_NO_INT; // No interrupt pending
     }
 
     pub fn handleIn(self: *Serial, port: u16, out: []u8) void {
@@ -92,7 +113,7 @@ pub const Serial = struct {
             REG_IER => if (self.lcr & LCR_DLAB != 0) self.dlm else self.ier,
             REG_IIR_FCR => blk: {
                 const v = self.iirValue();
-                if (v == 0x02) self.thre_pending = false;
+                if ((v & 0x0F) == IIR_THRE) self.thre_pending = false;
                 break :blk v;
             },
             REG_LCR => self.lcr,
@@ -103,6 +124,7 @@ pub const Serial = struct {
             else => 0,
         };
         for (out[1..]) |*b| b.* = 0;
+        if (!self.needsIrq()) self.irq_asserted = false;
     }
 
     pub fn handleOut(self: *Serial, port: u16, data: []const u8, sink: anytype) void {
@@ -126,16 +148,29 @@ pub const Serial = struct {
                         self.ier = byte;
                         if ((prev & IER_TX_EMPTY == 0) and (byte & IER_TX_EMPTY != 0)) {
                             self.thre_pending = true;
+                        } else if (byte & IER_TX_EMPTY == 0) {
+                            self.thre_pending = false;
                         }
                     }
                 },
-                REG_IIR_FCR => {}, // FIFO control (accepted)
+                REG_IIR_FCR => {
+                    self.fcr = byte & FCR_ENABLE;
+                    if (byte & FCR_CLEAR_RX != 0) {
+                        self.rx_head = 0;
+                        self.rx_tail = 0;
+                        self.rx_len = 0;
+                    }
+                    if (byte & FCR_CLEAR_TX != 0) {
+                        self.thre_pending = false;
+                    }
+                },
                 REG_LCR => self.lcr = byte,
                 REG_MCR => self.mcr = byte,
                 REG_SCR => self.scr = byte,
                 else => {},
             }
         }
+        if (!self.needsIrq()) self.irq_asserted = false;
     }
 };
 
@@ -212,4 +247,171 @@ test "COM1 RX FIFO sets LSR_DR and prioritizes RX IRQ in IIR" {
     serial.handleIn(COM1_BASE + REG_IIR_FCR, &iir);
     try std.testing.expectEqual(@as(u8, 0x02), iir[0]);
     try std.testing.expect(!serial.needsIrq());
+}
+
+test "COM1 FCR resets RX FIFO and TX pending state" {
+    const NoopSink = struct {
+        pub fn writeByte(_: *@This(), _: u8) void {}
+    };
+
+    var serial: Serial = .{};
+    var sink: NoopSink = .{};
+
+    serial.handleOut(COM1_BASE + REG_IER, &.{IER_RX_READY | IER_TX_EMPTY}, &sink);
+    try std.testing.expect(serial.enqueueRx('a'));
+    try std.testing.expect(serial.enqueueRx('b'));
+    try std.testing.expect(serial.needsIrq());
+
+    // Advance rx_head to verify FCR bit 1 resets all ring indices.
+    var ch: [1]u8 = undefined;
+    serial.handleIn(COM1_BASE + REG_DATA, &ch);
+    try std.testing.expectEqual(@as(u8, 'a'), ch[0]);
+    try std.testing.expectEqual(@as(usize, 1), serial.rx_head);
+
+    serial.handleOut(COM1_BASE + REG_IIR_FCR, &.{FCR_CLEAR_RX}, &sink);
+    try std.testing.expectEqual(@as(usize, 0), serial.rx_head);
+    try std.testing.expectEqual(@as(usize, 0), serial.rx_tail);
+    try std.testing.expectEqual(@as(usize, 0), serial.rx_len);
+
+    var lsr: [1]u8 = undefined;
+    serial.handleIn(COM1_BASE + REG_LSR, &lsr);
+    try std.testing.expectEqual(@as(u8, 0), lsr[0] & LSR_DR);
+
+    // THRE IRQ is still pending until FCR bit 2 clears TX state.
+    try std.testing.expect(serial.needsIrq());
+    serial.handleOut(COM1_BASE + REG_IIR_FCR, &.{FCR_CLEAR_TX}, &sink);
+    try std.testing.expect(!serial.thre_pending);
+    try std.testing.expect(!serial.needsIrq());
+
+    var iir: [1]u8 = undefined;
+    serial.handleIn(COM1_BASE + REG_IIR_FCR, &iir);
+    try std.testing.expectEqual(@as(u8, 0x01), iir[0]);
+}
+
+test "COM1 FCR enable reports 16550A FIFO bits in IIR and still clears THRE" {
+    const NoopSink = struct {
+        pub fn writeByte(_: *@This(), _: u8) void {}
+    };
+
+    var serial: Serial = .{};
+    var sink: NoopSink = .{};
+
+    // Linux writes FCR_ENABLE (or 0xC7) so autoconfig detects PORT_16550A (tx_loadsz=16).
+    serial.handleOut(COM1_BASE + REG_IIR_FCR, &.{0xC7}, &sink);
+    serial.handleOut(COM1_BASE + REG_IER, &.{IER_RX_READY | IER_TX_EMPTY}, &sink);
+    try std.testing.expect(serial.enqueueRx('x'));
+
+    var iir: [1]u8 = undefined;
+    serial.handleIn(COM1_BASE + REG_IIR_FCR, &iir);
+    try std.testing.expectEqual(@as(u8, 0xC4), iir[0]);
+
+    var ch: [1]u8 = undefined;
+    serial.handleIn(COM1_BASE + REG_DATA, &ch);
+    try std.testing.expectEqual(@as(u8, 'x'), ch[0]);
+
+    // Reading 0xC2 must clear thre_pending, leaving 0xC1.
+    serial.handleIn(COM1_BASE + REG_IIR_FCR, &iir);
+    try std.testing.expectEqual(@as(u8, 0xC2), iir[0]);
+    try std.testing.expect(!serial.needsIrq());
+    serial.handleIn(COM1_BASE + REG_IIR_FCR, &iir);
+    try std.testing.expectEqual(@as(u8, 0xC1), iir[0]);
+
+    // Disabling FIFO clears the upper 0xC0 bits.
+    serial.handleOut(COM1_BASE + REG_IIR_FCR, &.{0x00}, &sink);
+    serial.handleIn(COM1_BASE + REG_IIR_FCR, &iir);
+    try std.testing.expectEqual(@as(u8, 0x01), iir[0]);
+}
+
+test "COM1 IER_TX_EMPTY transitions and IIR read clears 0x02 leaving 0x01" {
+    const NoopSink = struct {
+        pub fn writeByte(_: *@This(), _: u8) void {}
+    };
+
+    var serial: Serial = .{};
+    var sink: NoopSink = .{};
+    var iir: [1]u8 = undefined;
+
+    // 0 -> 1 raises THRE IRQ.
+    serial.handleOut(COM1_BASE + REG_IER, &.{IER_TX_EMPTY}, &sink);
+    try std.testing.expect(serial.thre_pending);
+    try std.testing.expect(serial.needsIrq());
+
+    // Reading IIR clears 0x02 leaving 0x01.
+    serial.handleIn(COM1_BASE + REG_IIR_FCR, &iir);
+    try std.testing.expectEqual(@as(u8, 0x02), iir[0]);
+    try std.testing.expect(!serial.needsIrq());
+    serial.handleIn(COM1_BASE + REG_IIR_FCR, &iir);
+    try std.testing.expectEqual(@as(u8, 0x01), iir[0]);
+
+    // 1 -> 1 must not re-arm an acknowledged THRE interrupt.
+    serial.handleOut(COM1_BASE + REG_IER, &.{IER_RX_READY | IER_TX_EMPTY}, &sink);
+    try std.testing.expect(!serial.thre_pending);
+    try std.testing.expect(!serial.needsIrq());
+
+    // 1 -> 0 clears a pending THRE interrupt.
+    serial.handleOut(COM1_BASE + REG_DATA, &.{'!'}, &sink);
+    try std.testing.expect(serial.thre_pending);
+    try std.testing.expect(serial.needsIrq());
+    serial.handleOut(COM1_BASE + REG_IER, &.{IER_RX_READY}, &sink);
+    try std.testing.expect(!serial.thre_pending);
+    try std.testing.expect(!serial.needsIrq());
+}
+
+test "COM1 RX drain clears LSR_DR and needsIrq" {
+    const NoopSink = struct {
+        pub fn writeByte(_: *@This(), _: u8) void {}
+    };
+
+    var serial: Serial = .{};
+    var sink: NoopSink = .{};
+
+    serial.handleOut(COM1_BASE + REG_IER, &.{IER_RX_READY}, &sink);
+    try std.testing.expect(serial.enqueueRx('z'));
+    try std.testing.expect(serial.needsIrq());
+
+    var lsr: [1]u8 = undefined;
+    serial.handleIn(COM1_BASE + REG_LSR, &lsr);
+    try std.testing.expect(lsr[0] & LSR_DR != 0);
+
+    var ch: [1]u8 = undefined;
+    serial.handleIn(COM1_BASE + REG_DATA, &ch);
+    try std.testing.expectEqual(@as(u8, 'z'), ch[0]);
+
+    serial.handleIn(COM1_BASE + REG_LSR, &lsr);
+    try std.testing.expectEqual(@as(u8, 0), lsr[0] & LSR_DR);
+    try std.testing.expect(!serial.needsIrq());
+}
+
+test "COM1 takeIrqEdge latches rising edge and re-arms after clear" {
+    const NoopSink = struct {
+        pub fn writeByte(_: *@This(), _: u8) void {}
+    };
+
+    var serial: Serial = .{};
+    var sink: NoopSink = .{};
+
+    try std.testing.expect(!serial.takeIrqEdge());
+
+    serial.handleOut(COM1_BASE + REG_IER, &.{IER_TX_EMPTY}, &sink);
+    try std.testing.expect(serial.takeIrqEdge());
+    // Polling LSR or writing more THR bytes while asserted must not re-fire edge.
+    var lsr: [1]u8 = undefined;
+    serial.handleIn(COM1_BASE + REG_LSR, &lsr);
+    try std.testing.expect(!serial.takeIrqEdge());
+    serial.handleOut(COM1_BASE + REG_DATA, "abc", &sink);
+    try std.testing.expect(!serial.takeIrqEdge());
+
+    // Ack via IIR then write THR without an intervening takeIrqEdge(): edge must re-arm.
+    var iir: [1]u8 = undefined;
+    serial.handleIn(COM1_BASE + REG_IIR_FCR, &iir);
+    try std.testing.expectEqual(@as(u8, 0x02), iir[0]);
+    try std.testing.expect(!serial.irq_asserted);
+    serial.handleOut(COM1_BASE + REG_DATA, &.{'d'}, &sink);
+    try std.testing.expect(serial.takeIrqEdge());
+    try std.testing.expect(!serial.takeIrqEdge());
+
+    // Clearing via FCR resets the latch as well.
+    serial.handleOut(COM1_BASE + REG_IIR_FCR, &.{FCR_CLEAR_TX}, &sink);
+    try std.testing.expect(!serial.takeIrqEdge());
+    try std.testing.expect(!serial.irq_asserted);
 }
