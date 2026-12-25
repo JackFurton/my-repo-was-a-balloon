@@ -19,7 +19,7 @@ TIMEOUT_SEC="${TIMEOUT_SEC:-60}"
 USE_JAIL=0
 KEEP_DISK=0
 
-DEFAULT_CMDLINE="console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:8"
+DEFAULT_CMDLINE="console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw rootwait virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:8"
 
 usage() {
     cat <<EOF
@@ -99,24 +99,29 @@ run_case() {
     local start_ns end_ns elapsed_s
     start_ns="$(date +%s%N)"
     set +e
-    timeout "${TIMEOUT_SEC}" "${BALLOON_BIN}" \
+    (
+        sleep 2
+        cat <<EOF
+mount -t proc proc /proc 2>/dev/null || true
+echo "BENCH_WRITE_START"
+dd if=/dev/zero of=/bench.bin bs=${BS} count=${SIZE_MIB} conv=fsync 2>&1
+echo "BENCH_READ_START"
+sync
+echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+dd if=/bench.bin of=/dev/null bs=${BS} count=${SIZE_MIB} 2>&1
+echo "BENCH_DONE"
+rm -f /bench.bin
+sync
+reboot -f
+EOF
+    ) | timeout "${TIMEOUT_SEC}" "${BALLOON_BIN}" \
         --kernel "${KERNEL}" \
         --disk "${disk_copy}" \
         --memory "${MEMORY_MIB}" \
         --cpus "${CPUS}" \
         --cmdline "${cmdline}" \
         "${extra_args[@]}" \
-        > "${log_file}" 2>&1 <<EOF
-mount -t proc proc /proc 2>/dev/null || true
-echo "BENCH_WRITE_START"
-dd if=/dev/zero of=/tmp/bench.bin bs=${BS} count=${SIZE_MIB} conv=fsync 2>&1
-echo "BENCH_READ_START"
-echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
-dd if=/tmp/bench.bin of=/dev/null bs=${BS} count=${SIZE_MIB} 2>&1
-echo "BENCH_DONE"
-rm -f /tmp/bench.bin
-poweroff -f
-EOF
+        > "${log_file}" 2>&1
     local rc=$?
     set -e
     end_ns="$(date +%s%N)"
