@@ -111,18 +111,23 @@ fn rxQueueCanAccept(q: *const virtio_queue.Queue, guest_mem: []const u8) bool {
     return avail_idx != q.next_avail;
 }
 
+/// KVM_CPUID_FLAG_SIGNIFCANT_INDEX from `/usr/include/asm/kvm.h` (typo in UAPI name).
+pub const KVM_CPUID_FLAG_SIGNIFCANT_INDEX: u32 = 1 << 0;
+
 fn topologyShift(count: u32) u32 {
     if (count <= 1) return 0;
     return 32 - @clz(count - 1);
 }
 
-/// Patches x86 CPUID topology leaves (`0x1`, `0xB`, `0x1F`) for a guest vCPU.
+/// Patches x86 CPUID topology leaves (`0x1`, `0x4`, `0xB`, `0x1F`) for a guest vCPU.
 /// Ensures both BSP (`vcpu_id = 0`) and APs (`vcpu_id = 1..cpu_count-1`) report
-/// consistent logical CPU counts, HTT flag, initial APIC ID, and x2APIC ID.
+/// consistent logical CPU counts, cores per package, HTT flag, initial APIC ID,
+/// and x2APIC ID.
 pub fn patchCpuidTopology(entries: []kvm.CpuidEntry2, vcpu_id: u32, cpu_count: u32) void {
     const capped_count: u32 = @max(@min(cpu_count, 255), 1);
     const apic_id: u32 = vcpu_id & 0xFF;
     const next_shift = topologyShift(capped_count);
+    const max_cores_m1: u32 = @min(capped_count - 1, 0x3F);
 
     for (entries) |*e| {
         switch (e.function) {
@@ -136,15 +141,25 @@ pub fn patchCpuidTopology(entries: []kvm.CpuidEntry2, vcpu_id: u32, cpu_count: u
                     e.edx &= ~(@as(u32, 1) << 28);
                 }
             },
+            0x4 => {
+                // For valid cache subleaves (EAX[4:0] != 0), EAX[31:26] = max cores per package - 1.
+                if ((e.eax & 0x1F) != 0) {
+                    e.eax = (e.eax & 0x03FF_FFFF) | (max_cores_m1 << 26);
+                }
+            },
             0xB, 0x1F => {
                 // EDX = x2APIC ID of the current logical processor on every subleaf.
                 e.edx = vcpu_id;
                 const level_type = (e.ecx >> 8) & 0xFF;
-                if (level_type == 1) {
+                if (level_type == 0) {
+                    // Invalid / terminator subleaf: zero shift and processor count.
+                    e.eax = 0;
+                    e.ebx = 0;
+                } else if (level_type == 1) {
                     // SMT level: 1 thread per core.
                     e.eax = 0;
                     e.ebx = 1;
-                } else if (level_type >= 2) {
+                } else {
                     // Core / higher level: report all guest logical CPUs.
                     e.eax = next_shift;
                     e.ebx = capped_count;
@@ -153,6 +168,84 @@ pub fn patchCpuidTopology(entries: []kvm.CpuidEntry2, vcpu_id: u32, cpu_count: u
             else => {},
         }
     }
+}
+
+/// Guarantees that leaf `0xB` subleaves `0` (SMT), `1` (Core), and `2` (Invalid)
+/// exist and are valid in `cpuid`, synthesizing missing entries up to
+/// `kvm.MAX_CPUID_ENTRIES` and updating `cpuid.header.nent`. When `cpu_count > 1`,
+/// also ensures leaf `0x0` `EAX >= 0xB` so guests enumerate extended topology
+/// instead of falling back to legacy `detect_ht_early()`.
+/// Returns `true` if any `0xB` subleaf was synthesized or repaired.
+pub fn ensureCpuidLeaf0b(cpuid: *kvm.CpuidBuffer, vcpu_id: u32, cpu_count: u32) bool {
+    const capped_count: u32 = @max(@min(cpu_count, 255), 1);
+    const next_shift = topologyShift(capped_count);
+    var nent: usize = @min(cpuid.header.nent, kvm.MAX_CPUID_ENTRIES);
+
+    const desired = [3]kvm.CpuidEntry2{
+        .{
+            .function = 0xB,
+            .index = 0,
+            .flags = KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
+            .eax = 0,
+            .ebx = 1,
+            .ecx = 0x0100,
+            .edx = vcpu_id,
+        },
+        .{
+            .function = 0xB,
+            .index = 1,
+            .flags = KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
+            .eax = next_shift,
+            .ebx = capped_count,
+            .ecx = 0x0201,
+            .edx = vcpu_id,
+        },
+        .{
+            .function = 0xB,
+            .index = 2,
+            .flags = KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
+            .eax = 0,
+            .ebx = 0,
+            .ecx = 0x0002,
+            .edx = vcpu_id,
+        },
+    };
+
+    var present: [3]bool = .{ false, false, false };
+    var synthesized = false;
+
+    for (cpuid.entries[0..nent]) |*e| {
+        if (e.function == 0xB and e.index < 3) {
+            const idx: usize = @intCast(e.index);
+            present[idx] = true;
+            // Repair an invalid/terminator level_type on subleaf 0 or 1 so Linux
+            // never falls back to detect_ht_early() and misclassifies APs as SMT siblings.
+            if (idx < 2 and ((e.ecx >> 8) & 0xFF) == 0) {
+                e.* = desired[idx];
+                synthesized = true;
+            }
+        }
+    }
+
+    for (desired, 0..) |entry, idx| {
+        if (!present[idx] and nent < kvm.MAX_CPUID_ENTRIES) {
+            cpuid.entries[nent] = entry;
+            nent += 1;
+            synthesized = true;
+        }
+    }
+
+    cpuid.header.nent = @intCast(nent);
+
+    if (capped_count > 1) {
+        for (cpuid.entries[0..nent]) |*e| {
+            if (e.function == 0x0 and e.eax < 0xB) {
+                e.eax = 0xB;
+            }
+        }
+    }
+
+    return synthesized;
 }
 
 const SpinLock = struct {
@@ -957,7 +1050,15 @@ pub const MicroVm = struct {
         if (vcpu_id == 0 and self.bsp_cpuid_applied) return;
         var cpuid = kvm.CpuidBuffer.init(kvm.MAX_CPUID_ENTRIES);
         if (self.kvm_handle.getSupportedCpuid(&cpuid)) |nent| {
+            cpuid.header.nent = @intCast(nent);
             patchCpuidTopology(cpuid.entries[0..nent], vcpu_id, self.cpu_count);
+            const leaf0b_synthesized = ensureCpuidLeaf0b(&cpuid, vcpu_id, self.cpu_count);
+            if (self.cpu_count > 1 and vcpu_id == 0) {
+                std.debug.print(
+                    "[balloon] cpuid topology: cpus={d} leaf0b={s}\n",
+                    .{ self.cpu_count, if (leaf0b_synthesized) "synthesized" else "present" },
+                );
+            }
             if (vcpu.setCpuid2(&cpuid)) |_| {
                 if (vcpu_id == 0) self.bsp_cpuid_applied = true;
             } else |_| {}
@@ -1119,7 +1220,13 @@ pub const MicroVm = struct {
                     );
                     return;
                 },
-                .shutdown, .system_event => return,
+                .shutdown, .system_event => {
+                    std.debug.print(
+                        "[balloon] vcpu {d} exit: {s}\n",
+                        .{ vcpu_id, @tagName(run.exit_reason) },
+                    );
+                    return;
+                },
                 else => {},
             }
         }
@@ -1239,4 +1346,86 @@ test "patchCpuidTopology configures leaf 0x1, 0xB, and 0x1F for single and multi
     try std.testing.expectEqual(@as(u32, 2), topologyShift(3));
     try std.testing.expectEqual(@as(u32, 2), topologyShift(4));
     try std.testing.expectEqual(@as(u32, 4), topologyShift(16));
+}
+
+test "patchCpuidTopology patches leaf 0x4 cores per package and zeroes 0xB/0x1F terminators" {
+    var entries = [_]kvm.CpuidEntry2{
+        .{ .function = 0x4, .index = 0, .eax = 0x1C00_4121 },
+        .{ .function = 0x4, .index = 1, .eax = 0x0000_0000 }, // null cache terminator
+        .{ .function = 0xB, .index = 2, .eax = 99, .ebx = 88, .ecx = 0x0002, .edx = 0x55 },
+        .{ .function = 0x1F, .index = 2, .eax = 77, .ebx = 66, .ecx = 0x0002, .edx = 0x44 },
+    };
+
+    patchCpuidTopology(&entries, 2, 4);
+
+    // Leaf 0x4 subleaf 0: EAX[31:26] = 4 - 1 = 3, low bits preserved.
+    try std.testing.expectEqual(@as(u32, (3 << 26) | 0x0000_4121), entries[0].eax);
+    // Leaf 0x4 null terminator untouched.
+    try std.testing.expectEqual(@as(u32, 0), entries[1].eax);
+    // Leaf 0xB and 0x1F level_type == 0 terminators zero eax/ebx and set edx = vcpu_id.
+    try std.testing.expectEqual(@as(u32, 0), entries[2].eax);
+    try std.testing.expectEqual(@as(u32, 0), entries[2].ebx);
+    try std.testing.expectEqual(@as(u32, 2), entries[2].edx);
+    try std.testing.expectEqual(@as(u32, 0), entries[3].eax);
+    try std.testing.expectEqual(@as(u32, 0), entries[3].ebx);
+    try std.testing.expectEqual(@as(u32, 2), entries[3].edx);
+}
+
+test "ensureCpuidLeaf0b synthesizes missing 0xB subleaves and raises leaf 0x0 EAX" {
+    try std.testing.expectEqual(@as(u32, 1), KVM_CPUID_FLAG_SIGNIFCANT_INDEX);
+
+    var cpuid = kvm.CpuidBuffer.init(2);
+    cpuid.entries[0] = .{ .function = 0x0, .eax = 0x7 };
+    cpuid.entries[1] = .{ .function = 0x1, .ebx = 0x0004_0800, .edx = 1 << 28 };
+
+    patchCpuidTopology(cpuid.entries[0..cpuid.header.nent], 3, 4);
+    try std.testing.expect(ensureCpuidLeaf0b(&cpuid, 3, 4));
+    try std.testing.expectEqual(@as(u32, 5), cpuid.header.nent);
+    try std.testing.expectEqual(@as(u32, 0xB), cpuid.entries[0].eax);
+
+    const smt = cpuid.entries[2];
+    try std.testing.expectEqual(@as(u32, 0xB), smt.function);
+    try std.testing.expectEqual(@as(u32, 0), smt.index);
+    try std.testing.expectEqual(KVM_CPUID_FLAG_SIGNIFCANT_INDEX, smt.flags);
+    try std.testing.expectEqual(@as(u32, 0), smt.eax);
+    try std.testing.expectEqual(@as(u32, 1), smt.ebx);
+    try std.testing.expectEqual(@as(u32, 0x0100), smt.ecx);
+    try std.testing.expectEqual(@as(u32, 3), smt.edx);
+
+    const core = cpuid.entries[3];
+    try std.testing.expectEqual(@as(u32, 0xB), core.function);
+    try std.testing.expectEqual(@as(u32, 1), core.index);
+    try std.testing.expectEqual(KVM_CPUID_FLAG_SIGNIFCANT_INDEX, core.flags);
+    try std.testing.expectEqual(@as(u32, 2), core.eax);
+    try std.testing.expectEqual(@as(u32, 4), core.ebx);
+    try std.testing.expectEqual(@as(u32, 0x0201), core.ecx);
+    try std.testing.expectEqual(@as(u32, 3), core.edx);
+
+    const invalid = cpuid.entries[4];
+    try std.testing.expectEqual(@as(u32, 0xB), invalid.function);
+    try std.testing.expectEqual(@as(u32, 2), invalid.index);
+    try std.testing.expectEqual(KVM_CPUID_FLAG_SIGNIFCANT_INDEX, invalid.flags);
+    try std.testing.expectEqual(@as(u32, 0), invalid.eax);
+    try std.testing.expectEqual(@as(u32, 0), invalid.ebx);
+    try std.testing.expectEqual(@as(u32, 0x0002), invalid.ecx);
+    try std.testing.expectEqual(@as(u32, 3), invalid.edx);
+
+    // Calling again when all 3 subleaves are valid returns false and adds nothing.
+    try std.testing.expect(!ensureCpuidLeaf0b(&cpuid, 3, 4));
+    try std.testing.expectEqual(@as(u32, 5), cpuid.header.nent);
+}
+
+test "ensureCpuidLeaf0b repairs invalid level_type=0 on subleaf 0 and respects single-vCPU leaf 0x0" {
+    var cpuid = kvm.CpuidBuffer.init(2);
+    cpuid.entries[0] = .{ .function = 0x0, .eax = 0x7 };
+    cpuid.entries[1] = .{ .function = 0xB, .index = 0, .flags = 0, .eax = 9, .ebx = 9, .ecx = 0x0000, .edx = 9 };
+
+    try std.testing.expect(ensureCpuidLeaf0b(&cpuid, 0, 1));
+    try std.testing.expectEqual(@as(u32, 4), cpuid.header.nent);
+    // Single vCPU does not bump leaf 0x0 EAX.
+    try std.testing.expectEqual(@as(u32, 0x7), cpuid.entries[0].eax);
+    // Subleaf 0 repaired to valid SMT level.
+    try std.testing.expectEqual(@as(u32, 0x0100), cpuid.entries[1].ecx);
+    try std.testing.expectEqual(@as(u32, 1), cpuid.entries[1].ebx);
+    try std.testing.expectEqual(KVM_CPUID_FLAG_SIGNIFCANT_INDEX, cpuid.entries[1].flags);
 }
