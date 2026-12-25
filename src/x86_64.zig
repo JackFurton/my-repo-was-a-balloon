@@ -205,6 +205,13 @@ pub fn setupLongMode(mem: []u8, sregs: *kvm.Sregs) void {
 pub fn setupLimineLongMode(mem: []u8, sregs: *kvm.Sregs, kernel_phys_base: u64) void {
     setupLongMode(mem, sregs);
 
+    // Match Limine's baseline control registers:
+    // - CR0.WP enforces write protection for supervisor writes to read-only pages.
+    // - EFER.NXE enables PTE bit 63 (no-execute) so kernels checking CPUID
+    //   0x80000001 EDX bit 20 do not fault with #PF RSVD on CR3 switch.
+    sregs.cr0 = (Cr0{ .pe = true, .pg = true, .ne = true, .et = true, .wp = true }).toU64();
+    sregs.efer = (Efer{ .lme = true, .lma = true, .nxe = true }).toU64();
+
     // PML4[256] -> PDPT_ADDR maps HHDM (0xFFFF_8000_0000_0000 -> phys 0x0, 1 GiB).
     writeU64(mem, PML4_ADDR + 256 * 8, PageTableEntry.fromAddr(PDPT_ADDR).toU64());
 
@@ -295,4 +302,44 @@ test "x86_64 paging and control structs match bit widths" {
 
     const efer: Efer = .{ .lme = true, .lma = true };
     try std.testing.expectEqual(@as(u64, 0x500), efer.toU64());
+}
+
+test "setupLimineLongMode enables EFER.NXE, CR0.WP, HHDM, and higher-half mappings" {
+    const allocator = std.testing.allocator;
+    const mem = try allocator.alloc(u8, 0x10000);
+    defer allocator.free(mem);
+    @memset(mem, 0);
+
+    var sregs = std.mem.zeroes(kvm.Sregs);
+    const kernel_phys_base: u64 = 0x20_0000;
+    setupLimineLongMode(mem, &sregs, kernel_phys_base);
+
+    // Control registers: EFER.LME | EFER.LMA | EFER.NXE (0xD00) and CR0.WP (0x8001_0031).
+    try std.testing.expectEqual(@as(u64, 0xD00), sregs.efer);
+    try std.testing.expect((sregs.efer & (1 << 8)) != 0); // LME
+    try std.testing.expect((sregs.efer & (1 << 10)) != 0); // LMA
+    try std.testing.expect((sregs.efer & (1 << 11)) != 0); // NXE
+    try std.testing.expectEqual(@as(u64, 0x8001_0031), sregs.cr0);
+    try std.testing.expect((sregs.cr0 & (1 << 16)) != 0); // WP
+
+    // HHDM: PML4[256] -> PDPT_ADDR.
+    const pml4_256 = std.mem.readInt(u64, mem[PML4_ADDR + 256 * 8 ..][0..8], .little);
+    try std.testing.expectEqual(PageTableEntry.fromAddr(PDPT_ADDR).toU64(), pml4_256);
+
+    // Higher-half kernel: PML4[511] -> HIGH_PDPT_ADDR -> PDPT[510] -> HIGH_PD_ADDR -> kernel_phys_base.
+    const pml4_511 = std.mem.readInt(u64, mem[PML4_ADDR + 511 * 8 ..][0..8], .little);
+    try std.testing.expectEqual(PageTableEntry.fromAddr(HIGH_PDPT_ADDR).toU64(), pml4_511);
+
+    const high_pdpt_510 = std.mem.readInt(u64, mem[HIGH_PDPT_ADDR + 510 * 8 ..][0..8], .little);
+    try std.testing.expectEqual(PageTableEntry.fromAddr(HIGH_PD_ADDR).toU64(), high_pdpt_510);
+
+    var expected_first = PageTableEntry.fromAddr(kernel_phys_base);
+    expected_first.huge_page = true;
+    const high_pd_0 = std.mem.readInt(u64, mem[HIGH_PD_ADDR..][0..8], .little);
+    try std.testing.expectEqual(expected_first.toU64(), high_pd_0);
+
+    var expected_last = PageTableEntry.fromAddr(kernel_phys_base + 511 * (2 * 1024 * 1024));
+    expected_last.huge_page = true;
+    const high_pd_511 = std.mem.readInt(u64, mem[HIGH_PD_ADDR + 511 * 8 ..][0..8], .little);
+    try std.testing.expectEqual(expected_last.toU64(), high_pd_511);
 }
