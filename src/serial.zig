@@ -33,6 +33,22 @@ const IIR_FIFO_ENABLED: u8 = 0xC0;
 
 const RX_FIFO_CAP: usize = 256;
 
+/// Compact 8-byte snapshot of 16550 UART register state for `BLNSNAP2`.
+pub const SerialState = extern struct {
+    ier: u8 = 0,
+    lcr: u8 = 0,
+    mcr: u8 = 0,
+    fcr: u8 = 0,
+    scr: u8 = 0,
+    dll: u8 = 0,
+    dlm: u8 = 0,
+    valid: u8 = 0,
+};
+
+comptime {
+    if (@sizeOf(SerialState) != 8) @compileError("SerialState must be 8 bytes");
+}
+
 pub const Serial = struct {
     ier: u8 = 0,
     fcr: u8 = 0,
@@ -76,6 +92,35 @@ pub const Serial = struct {
         self.rx_len -= 1;
         self.bytes_read += 1;
         return b;
+    }
+
+    /// Captures the guest-configured UART register state with `valid = 1`.
+    pub fn getState(self: *const Serial) SerialState {
+        return .{
+            .ier = self.ier,
+            .lcr = self.lcr,
+            .mcr = self.mcr,
+            .fcr = self.fcr,
+            .scr = self.scr,
+            .dll = self.dll,
+            .dlm = self.dlm,
+            .valid = 1,
+        };
+    }
+
+    /// Restores UART register state from a snapshot and clears edge/TX latches
+    /// so the very first RX byte after restore raises a clean IRQ4 edge.
+    pub fn setState(self: *Serial, state: SerialState) void {
+        if (state.valid == 0) return;
+        self.ier = state.ier;
+        self.lcr = state.lcr;
+        self.mcr = state.mcr;
+        self.fcr = state.fcr & FCR_ENABLE;
+        self.scr = state.scr;
+        self.dll = state.dll;
+        self.dlm = state.dlm;
+        self.irq_asserted = false;
+        self.thre_pending = false;
     }
 
     /// Returns true if the guest should observe an asserted COM1 interrupt (IRQ 4).
@@ -414,4 +459,59 @@ test "COM1 takeIrqEdge latches rising edge and re-arms after clear" {
     serial.handleOut(COM1_BASE + REG_IIR_FCR, &.{FCR_CLEAR_TX}, &sink);
     try std.testing.expect(!serial.takeIrqEdge());
     try std.testing.expect(!serial.irq_asserted);
+}
+
+test "COM1 SerialState getState/setState round-trip re-arms IRQ4 edge" {
+    const NoopSink = struct {
+        pub fn writeByte(_: *@This(), _: u8) void {}
+    };
+
+    var src: Serial = .{};
+    var sink: NoopSink = .{};
+
+    src.handleOut(COM1_BASE + REG_LCR, &.{LCR_DLAB | 0x03}, &sink);
+    src.handleOut(COM1_BASE + REG_DATA, &.{0x0C}, &sink);
+    src.handleOut(COM1_BASE + REG_IER, &.{0x01}, &sink);
+    src.handleOut(COM1_BASE + REG_LCR, &.{0x03}, &sink);
+    src.handleOut(COM1_BASE + REG_MCR, &.{0x0B}, &sink);
+    src.handleOut(COM1_BASE + REG_IIR_FCR, &.{0xC7}, &sink);
+    src.handleOut(COM1_BASE + REG_SCR, &.{0x5A}, &sink);
+    src.handleOut(COM1_BASE + REG_IER, &.{IER_RX_READY}, &sink);
+
+    const saved = src.getState();
+    try std.testing.expectEqual(@as(u8, 1), saved.valid);
+    try std.testing.expectEqual(@as(u8, IER_RX_READY), saved.ier);
+    try std.testing.expectEqual(@as(u8, 0x03), saved.lcr);
+    try std.testing.expectEqual(@as(u8, 0x0B), saved.mcr);
+    try std.testing.expectEqual(@as(u8, FCR_ENABLE), saved.fcr);
+    try std.testing.expectEqual(@as(u8, 0x5A), saved.scr);
+    try std.testing.expectEqual(@as(u8, 0x0C), saved.dll);
+    try std.testing.expectEqual(@as(u8, 0x01), saved.dlm);
+
+    // Invalid state (e.g. from older snapshots) must be ignored.
+    var untouched: Serial = .{ .ier = 0x02 };
+    untouched.setState(.{ .ier = 0x0F, .valid = 0 });
+    try std.testing.expectEqual(@as(u8, 0x02), untouched.ier);
+
+    // Restoring clears irq_asserted and thre_pending so first RX byte fires IRQ4.
+    var dst: Serial = .{ .irq_asserted = true, .thre_pending = true };
+    dst.setState(.{
+        .ier = saved.ier,
+        .lcr = saved.lcr,
+        .mcr = saved.mcr,
+        .fcr = 0xC7, // masked down to FCR_ENABLE
+        .scr = saved.scr,
+        .dll = saved.dll,
+        .dlm = saved.dlm,
+        .valid = saved.valid,
+    });
+    try std.testing.expect(!dst.irq_asserted);
+    try std.testing.expect(!dst.thre_pending);
+    try std.testing.expectEqual(@as(u8, FCR_ENABLE), dst.fcr);
+    try std.testing.expect(!dst.needsIrq());
+
+    try std.testing.expect(dst.enqueueRx('\r'));
+    try std.testing.expect(dst.needsIrq());
+    try std.testing.expect(dst.takeIrqEdge());
+    try std.testing.expect(!dst.takeIrqEdge());
 }

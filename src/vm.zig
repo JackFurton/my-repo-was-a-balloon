@@ -498,6 +498,7 @@ pub const MicroVm = struct {
             .mem_size = self.mem.bytes.len,
             .balloon_num_pages = self.balloon.num_pages,
             .balloon_actual = self.balloon.actual,
+            .serial_state = self.serial.getState(),
             .msrs = msrs_buf[0..msr_count],
         };
 
@@ -594,6 +595,9 @@ pub const MicroVm = struct {
 
         self.balloon.num_pages = loaded.header.balloon_num_pages;
         self.balloon.actual = loaded.header.balloon_actual;
+        if (loaded.serial_state) |serial_state| {
+            self.serial.setState(serial_state);
+        }
 
         const elapsed_ns = monotonicNs() -| start_ns;
         const elapsed_ms = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, std.time.ns_per_ms);

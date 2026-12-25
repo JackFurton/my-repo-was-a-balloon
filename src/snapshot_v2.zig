@@ -16,7 +16,8 @@
 //!     irqchip_count: u32
 //!     balloon_num_pages: u32
 //!     balloon_actual: u32
-//!     reserved[16]
+//!     serial[8]          = optional SerialState (valid == 1 when populated)
+//!     reserved[8]
 //!   kvm.Regs (144 bytes)
 //!   kvm.Sregs (312 bytes)
 //!   Optional kvm.MsrEntry[msr_count]        (when FLAG_HAS_MSRS is set)
@@ -30,6 +31,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const kvm = @import("kvm.zig");
+const serial_mod = @import("serial.zig");
 
 pub const MAGIC = "BLNSNAP2";
 pub const VERSION: u32 = 2;
@@ -122,7 +124,8 @@ pub const Header = extern struct {
     irqchip_count: u32 = 0,
     balloon_num_pages: u32 = 0,
     balloon_actual: u32 = 0,
-    reserved: [16]u8 = @splat(0),
+    serial: [8]u8 = @splat(0),
+    reserved: [8]u8 = @splat(0),
 };
 
 comptime {
@@ -161,6 +164,8 @@ comptime {
     if (KVM_GET_DIRTY_LOG != 0x4010ae42) @compileError("KVM_GET_DIRTY_LOG mismatch");
 
     if (@sizeOf(Header) != 64) @compileError("snapshot v2 Header must be 64 bytes");
+    if (@offsetOf(Header, "serial") != 48) @compileError("snapshot v2 Header.serial offset mismatch");
+    if (@offsetOf(Header, "reserved") != 56) @compileError("snapshot v2 Header.reserved offset mismatch");
 }
 
 pub const SnapshotError = error{
@@ -188,6 +193,7 @@ pub const SnapshotState = struct {
     mem_size: u64,
     balloon_num_pages: u32 = 0,
     balloon_actual: u32 = 0,
+    serial_state: ?serial_mod.SerialState = null,
     msrs: ?[]const kvm.MsrEntry = null,
     irqchips: ?[]const IrqchipState = null,
     lapic: ?*const LapicState = null,
@@ -209,6 +215,7 @@ pub const LoadedSnapshot = struct {
     irqchip_count: u32,
     has_lapic: bool,
     has_pit2: bool,
+    serial_state: ?serial_mod.SerialState = null,
 };
 
 pub const SaveStats = struct {
@@ -369,6 +376,11 @@ pub fn save(
     const fd: linux.fd_t = @intCast(rc);
     defer _ = linux.close(fd);
 
+    var serial_bytes: [8]u8 = @splat(0);
+    if (state.serial_state) |ss| {
+        serial_bytes = std.mem.toBytes(ss);
+    }
+
     var hdr: Header = .{
         .flags = flags,
         .mem_size = state.mem_size,
@@ -378,6 +390,7 @@ pub fn save(
         .irqchip_count = irqchip_count,
         .balloon_num_pages = state.balloon_num_pages,
         .balloon_actual = state.balloon_actual,
+        .serial = serial_bytes,
     };
 
     var written: u64 = 0;
@@ -545,6 +558,9 @@ pub fn load(
         try readAll(fd, guest_mem[start .. start + PAGE_SIZE]);
     }
 
+    const raw_serial = std.mem.bytesToValue(serial_mod.SerialState, &hdr.serial);
+    const serial_state: ?serial_mod.SerialState = if (raw_serial.valid == 1) raw_serial else null;
+
     return .{
         .header = hdr,
         .regs = regs,
@@ -553,6 +569,7 @@ pub fn load(
         .irqchip_count = loaded_irqchips,
         .has_lapic = has_lapic,
         .has_pit2 = has_pit2,
+        .serial_state = serial_state,
     };
 }
 
@@ -611,6 +628,8 @@ test "KVM snapshot v2 struct sizes, alignments, and offsets match host linux/kvm
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(DirtyLog, "dirty_bitmap"));
 
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(Header));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(Header, "serial"));
+    try std.testing.expectEqual(@as(usize, 56), @offsetOf(Header, "reserved"));
 }
 
 test "dirty bitmap helpers follow KVM 64-bit little-endian layout" {
@@ -766,5 +785,52 @@ test "BLNSNAP2 auto-sparse mode skips zero pages when bitmap is null" {
     try std.testing.expectEqual(@as(u32, 0), loaded.irqchip_count);
     try std.testing.expect(!loaded.has_lapic);
     try std.testing.expect(!loaded.has_pit2);
+    try std.testing.expect(loaded.serial_state == null);
     try std.testing.expectEqualSlices(u8, src_mem, dst_mem);
+}
+
+test "BLNSNAP2 preserves SerialState and raises IRQ4 edge on first RX after restore" {
+    const snap_path = "/tmp/balloon-snap-v2-serial.bin";
+    defer _ = linux.unlink(snap_path);
+
+    const NoopSink = struct {
+        pub fn writeByte(_: *@This(), _: u8) void {}
+    };
+
+    var src_serial: serial_mod.Serial = .{};
+    var sink: NoopSink = .{};
+    src_serial.handleOut(serial_mod.COM1_BASE + 3, &.{0x83}, &sink); // LCR: DLAB | 8N1
+    src_serial.handleOut(serial_mod.COM1_BASE + 0, &.{0x01}, &sink); // DLL
+    src_serial.handleOut(serial_mod.COM1_BASE + 1, &.{0x00}, &sink); // DLM
+    src_serial.handleOut(serial_mod.COM1_BASE + 3, &.{0x03}, &sink); // LCR: 8N1
+    src_serial.handleOut(serial_mod.COM1_BASE + 2, &.{0xC7}, &sink); // FCR: enable FIFO
+    src_serial.handleOut(serial_mod.COM1_BASE + 4, &.{0x0B}, &sink); // MCR: DTR | RTS | OUT2
+    src_serial.handleOut(serial_mod.COM1_BASE + 7, &.{0x42}, &sink); // SCR
+    src_serial.handleOut(serial_mod.COM1_BASE + 1, &.{0x01}, &sink); // IER: RX ready
+
+    const mem_size = 4 * PAGE_SIZE;
+    var src_mem: [mem_size]u8 = @splat(0);
+    _ = try save(snap_path, .{
+        .regs = .{ .rip = 0xffffffff815a69a2 },
+        .sregs = .{},
+        .mem_size = mem_size,
+        .serial_state = src_serial.getState(),
+    }, &src_mem, null);
+
+    var dst_mem: [mem_size]u8 = @splat(0);
+    const loaded = try load(snap_path, &dst_mem, .{});
+    const serial_state = loaded.serial_state orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u8, 1), serial_state.valid);
+    try std.testing.expectEqual(@as(u8, 0x01), serial_state.ier);
+    try std.testing.expectEqual(@as(u8, 0x03), serial_state.lcr);
+    try std.testing.expectEqual(@as(u8, 0x0B), serial_state.mcr);
+    try std.testing.expectEqual(@as(u8, 0x01), serial_state.fcr);
+    try std.testing.expectEqual(@as(u8, 0x42), serial_state.scr);
+    try std.testing.expectEqual(@as(u8, 0x01), serial_state.dll);
+    try std.testing.expectEqual(@as(u8, 0x00), serial_state.dlm);
+
+    var dst_serial: serial_mod.Serial = .{};
+    dst_serial.setState(serial_state);
+    try std.testing.expect(dst_serial.enqueueRx('\r'));
+    try std.testing.expect(dst_serial.takeIrqEdge());
 }
