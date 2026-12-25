@@ -316,7 +316,15 @@ fn checkSyscall(rc: usize) KvmError!usize {
 }
 
 pub fn ioctlChecked(fd: linux.fd_t, request: u32, arg: usize) KvmError!usize {
-    return checkSyscall(linux.ioctl(fd, request, arg));
+    const rc = linux.ioctl(fd, request, arg);
+    const err = linux.errno(rc);
+    if (err != .SUCCESS and err != .INTR) {
+        std.debug.print(
+            "[kvm] ioctl 0x{x} failed: errno={s} ({d})\n",
+            .{ request, @tagName(err), @backingInt(err) },
+        );
+    }
+    return checkSyscall(rc);
 }
 
 pub fn mmapAnon(size: usize) KvmError![]align(std.heap.page_size_min) u8 {
