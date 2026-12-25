@@ -24,6 +24,7 @@
 //!   Optional IrqchipState[irqchip_count]    (when FLAG_HAS_IRQCHIP is set)
 //!   Optional LapicState                     (when FLAG_HAS_LAPIC is set)
 //!   Optional PitState2                      (when FLAG_HAS_PIT2 is set)
+//!   Optional ClockData                      (when FLAG_HAS_CLOCK is set)
 //!   Sparse page records[num_dirty_pages]:
 //!     page_index: u64
 //!     data[page_size]
@@ -41,7 +42,9 @@ pub const FLAG_HAS_MSRS: u32 = 1 << 0;
 pub const FLAG_HAS_IRQCHIP: u32 = 1 << 1;
 pub const FLAG_HAS_LAPIC: u32 = 1 << 2;
 pub const FLAG_HAS_PIT2: u32 = 1 << 3;
-pub const KNOWN_FLAGS: u32 = FLAG_HAS_MSRS | FLAG_HAS_IRQCHIP | FLAG_HAS_LAPIC | FLAG_HAS_PIT2;
+pub const FLAG_HAS_CLOCK: u32 = 1 << 4;
+pub const KNOWN_FLAGS: u32 =
+    FLAG_HAS_MSRS | FLAG_HAS_IRQCHIP | FLAG_HAS_LAPIC | FLAG_HAS_PIT2 | FLAG_HAS_CLOCK;
 
 pub const MAX_IRQCHIPS: usize = 3;
 
@@ -88,6 +91,13 @@ pub const PitState2 = extern struct {
     reserved: [9]u32 = @splat(0),
 };
 
+/// ABI-matched `struct kvm_clock_data` (48 bytes, align 8).
+pub const ClockData = extern struct {
+    clock: u64 = 0,
+    flags: u32 = 0,
+    pad: [9]u32 = @splat(0),
+};
+
 /// ABI-matched `struct kvm_dirty_log` (16 bytes, align 8).
 pub const DirtyLog = extern struct {
     slot: u32 = 0,
@@ -111,6 +121,8 @@ pub const KVM_GET_LAPIC: u32 = kvm.IOR(0x8e, LapicState);
 pub const KVM_SET_LAPIC: u32 = kvm.IOW(0x8f, LapicState);
 pub const KVM_GET_PIT2: u32 = kvm.IOR(0x9f, PitState2);
 pub const KVM_SET_PIT2: u32 = kvm.IOW(0xa0, PitState2);
+pub const KVM_SET_CLOCK: u32 = kvm.IOW(0x7b, ClockData);
+pub const KVM_GET_CLOCK: u32 = kvm.IOR(0x7c, ClockData);
 pub const KVM_GET_DIRTY_LOG: u32 = kvm.IOW(0x42, DirtyLog);
 
 pub const Header = extern struct {
@@ -149,6 +161,12 @@ comptime {
     if (@offsetOf(PitState2, "flags") != 72) @compileError("PitState2.flags offset mismatch");
     if (@offsetOf(PitState2, "reserved") != 76) @compileError("PitState2.reserved offset mismatch");
 
+    if (@sizeOf(ClockData) != 48) @compileError("ClockData must be 48 bytes");
+    if (@alignOf(ClockData) != 8) @compileError("ClockData must be 8-byte aligned");
+    if (@offsetOf(ClockData, "clock") != 0) @compileError("ClockData.clock offset mismatch");
+    if (@offsetOf(ClockData, "flags") != 8) @compileError("ClockData.flags offset mismatch");
+    if (@offsetOf(ClockData, "pad") != 12) @compileError("ClockData.pad offset mismatch");
+
     if (@sizeOf(DirtyLog) != 16) @compileError("DirtyLog must be 16 bytes");
     if (@alignOf(DirtyLog) != 8) @compileError("DirtyLog must be 8-byte aligned");
     if (@offsetOf(DirtyLog, "slot") != 0) @compileError("DirtyLog.slot offset mismatch");
@@ -161,6 +179,8 @@ comptime {
     if (KVM_SET_LAPIC != 0x4400ae8f) @compileError("KVM_SET_LAPIC mismatch");
     if (KVM_GET_PIT2 != 0x8070ae9f) @compileError("KVM_GET_PIT2 mismatch");
     if (KVM_SET_PIT2 != 0x4070aea0) @compileError("KVM_SET_PIT2 mismatch");
+    if (KVM_SET_CLOCK != 0x4030ae7b) @compileError("KVM_SET_CLOCK mismatch");
+    if (KVM_GET_CLOCK != 0x8030ae7c) @compileError("KVM_GET_CLOCK mismatch");
     if (KVM_GET_DIRTY_LOG != 0x4010ae42) @compileError("KVM_GET_DIRTY_LOG mismatch");
 
     if (@sizeOf(Header) != 64) @compileError("snapshot v2 Header must be 64 bytes");
@@ -198,6 +218,7 @@ pub const SnapshotState = struct {
     irqchips: ?[]const IrqchipState = null,
     lapic: ?*const LapicState = null,
     pit2: ?*const PitState2 = null,
+    clock: ?ClockData = null,
 };
 
 pub const LoadBuffers = struct {
@@ -215,6 +236,7 @@ pub const LoadedSnapshot = struct {
     irqchip_count: u32,
     has_lapic: bool,
     has_pit2: bool,
+    clock: ?ClockData = null,
     serial_state: ?serial_mod.SerialState = null,
 };
 
@@ -364,6 +386,7 @@ pub fn save(
     }
     if (state.lapic != null) flags |= FLAG_HAS_LAPIC;
     if (state.pit2 != null) flags |= FLAG_HAS_PIT2;
+    if (state.clock != null) flags |= FLAG_HAS_CLOCK;
 
     var pbuf: [4096]u8 = undefined;
     const path_z = try toCPath(path, &pbuf);
@@ -424,6 +447,10 @@ pub fn save(
     if (state.pit2) |pit2| {
         try writeAll(fd, std.mem.asBytes(pit2));
         written += @sizeOf(PitState2);
+    }
+    if (state.clock) |clock| {
+        try writeAll(fd, std.mem.asBytes(&clock));
+        written += @sizeOf(ClockData);
     }
 
     var saved: u32 = 0;
@@ -546,6 +573,13 @@ pub fn load(
         }
     }
 
+    var clock: ?ClockData = null;
+    if ((hdr.flags & FLAG_HAS_CLOCK) != 0) {
+        var clk: ClockData = undefined;
+        try readAll(fd, std.mem.asBytes(&clk));
+        clock = clk;
+    }
+
     @memset(guest_mem, 0);
 
     var i: u32 = 0;
@@ -569,6 +603,7 @@ pub fn load(
         .irqchip_count = loaded_irqchips,
         .has_lapic = has_lapic,
         .has_pit2 = has_pit2,
+        .clock = clock,
         .serial_state = serial_state,
     };
 }
@@ -596,6 +631,8 @@ test "KVM snapshot v2 ioctl numbers match host linux/kvm.h" {
     try std.testing.expectEqual(@as(u32, 0x4400ae8f), KVM_SET_LAPIC);
     try std.testing.expectEqual(@as(u32, 0x8070ae9f), KVM_GET_PIT2);
     try std.testing.expectEqual(@as(u32, 0x4070aea0), KVM_SET_PIT2);
+    try std.testing.expectEqual(@as(u32, 0x4030ae7b), KVM_SET_CLOCK);
+    try std.testing.expectEqual(@as(u32, 0x8030ae7c), KVM_GET_CLOCK);
     try std.testing.expectEqual(@as(u32, 0x4010ae42), KVM_GET_DIRTY_LOG);
     try std.testing.expectEqual(@as(u32, 0x1), KVM_MEM_LOG_DIRTY_PAGES);
     try std.testing.expectEqual(@as(u32, 0), KVM_IRQCHIP_PIC_MASTER);
@@ -620,6 +657,12 @@ test "KVM snapshot v2 struct sizes, alignments, and offsets match host linux/kvm
     try std.testing.expectEqual(@as(usize, 0), @offsetOf(PitState2, "channels"));
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(PitState2, "flags"));
     try std.testing.expectEqual(@as(usize, 76), @offsetOf(PitState2, "reserved"));
+
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(ClockData));
+    try std.testing.expectEqual(@as(usize, 8), @alignOf(ClockData));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(ClockData, "clock"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(ClockData, "flags"));
+    try std.testing.expectEqual(@as(usize, 12), @offsetOf(ClockData, "pad"));
 
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(DirtyLog));
     try std.testing.expectEqual(@as(usize, 8), @alignOf(DirtyLog));
@@ -785,8 +828,37 @@ test "BLNSNAP2 auto-sparse mode skips zero pages when bitmap is null" {
     try std.testing.expectEqual(@as(u32, 0), loaded.irqchip_count);
     try std.testing.expect(!loaded.has_lapic);
     try std.testing.expect(!loaded.has_pit2);
+    try std.testing.expect(loaded.clock == null);
     try std.testing.expect(loaded.serial_state == null);
     try std.testing.expectEqualSlices(u8, src_mem, dst_mem);
+}
+
+test "BLNSNAP2 preserves ClockData when FLAG_HAS_CLOCK is set" {
+    const snap_path = "/tmp/balloon-snap-v2-clock.bin";
+    defer _ = linux.unlink(snap_path);
+
+    const mem_size = 4 * PAGE_SIZE;
+    var src_mem: [mem_size]u8 = @splat(0);
+    src_mem[PAGE_SIZE] = 0xAB;
+
+    const clock_in: ClockData = .{
+        .clock = 8_643_123_456,
+        .flags = 2, // KVM_CLOCK_TSC_STABLE
+    };
+    _ = try save(snap_path, .{
+        .regs = .{ .rip = 0xffffffff815a69a2 },
+        .sregs = .{},
+        .mem_size = mem_size,
+        .clock = clock_in,
+    }, &src_mem, null);
+
+    var dst_mem: [mem_size]u8 = @splat(0);
+    const loaded = try load(snap_path, &dst_mem, .{});
+    try std.testing.expect((loaded.header.flags & FLAG_HAS_CLOCK) != 0);
+    const clock_out = loaded.clock orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(clock_in.clock, clock_out.clock);
+    try std.testing.expectEqual(clock_in.flags, clock_out.flags);
+    try std.testing.expectEqualSlices(u8, &src_mem, &dst_mem);
 }
 
 test "BLNSNAP2 preserves SerialState and raises IRQ4 edge on first RX after restore" {

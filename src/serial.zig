@@ -112,7 +112,7 @@ pub const Serial = struct {
     /// so the very first RX byte after restore raises a clean IRQ4 edge.
     pub fn setState(self: *Serial, state: SerialState) void {
         if (state.valid == 0) return;
-        self.ier = state.ier;
+        self.ier = state.ier & 0x0F;
         self.lcr = state.lcr;
         self.mcr = state.mcr;
         self.fcr = state.fcr & FCR_ENABLE;
@@ -190,10 +190,11 @@ pub const Serial = struct {
                         self.dlm = byte;
                     } else {
                         const prev = self.ier;
-                        self.ier = byte;
-                        if ((prev & IER_TX_EMPTY == 0) and (byte & IER_TX_EMPTY != 0)) {
+                        const masked = byte & 0x0F;
+                        self.ier = masked;
+                        if ((prev & IER_TX_EMPTY == 0) and (masked & IER_TX_EMPTY != 0)) {
                             self.thre_pending = true;
-                        } else if (byte & IER_TX_EMPTY == 0) {
+                        } else if (masked & IER_TX_EMPTY == 0) {
                             self.thre_pending = false;
                         }
                     }
@@ -514,4 +515,19 @@ test "COM1 SerialState getState/setState round-trip re-arms IRQ4 edge" {
     try std.testing.expect(dst.needsIrq());
     try std.testing.expect(dst.takeIrqEdge());
     try std.testing.expect(!dst.takeIrqEdge());
+}
+
+test "COM1 IER masks upper bits 4..7 to stay 16550A compliant" {
+    const NoopSink = struct {
+        pub fn writeByte(_: *@This(), _: u8) void {}
+    };
+
+    var serial: Serial = .{};
+    var sink: NoopSink = .{};
+    serial.handleOut(COM1_BASE + REG_IER, &.{0x55}, &sink);
+    var ier: [1]u8 = undefined;
+    serial.handleIn(COM1_BASE + REG_IER, &ier);
+    try std.testing.expectEqual(@as(u8, 0x05), ier[0]);
+    serial.setState(.{ .ier = 0x55, .valid = 1 });
+    try std.testing.expectEqual(@as(u8, 0x05), serial.ier);
 }

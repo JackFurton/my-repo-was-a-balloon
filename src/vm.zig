@@ -34,13 +34,22 @@ pub const NET_IRQ: u32 = 8;
 
 const PAGES_PER_MIB: u32 = (1024 * 1024) / 4096;
 
+const MSR_IA32_TSC: u32 = 0x0000_0010;
+const MSR_IA32_APIC_BASE: u32 = 0x0000_001b;
+const MSR_IA32_TSC_DEADLINE: u32 = 0x0000_06e0;
+const MSR_KVM_WALL_CLOCK_NEW: u32 = 0x4b56_4d00;
+const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4b56_4d01;
+
+// Keep IA32_TSC before IA32_TSC_DEADLINE and MSR_KVM_SYSTEM_TIME_NEW.
 const SAVED_MSR_INDICES = [_]u32{
-    0x0000_0010, // IA32_TSC
+    MSR_IA32_TSC,
+    MSR_IA32_APIC_BASE,
     0x0000_0174, // IA32_SYSENTER_CS
     0x0000_0175, // IA32_SYSENTER_ESP
     0x0000_0176, // IA32_SYSENTER_EIP
     0x0000_01a0, // IA32_MISC_ENABLE
     0x0000_0277, // IA32_PAT
+    MSR_IA32_TSC_DEADLINE,
     0xc000_0080, // IA32_EFER
     0xc000_0081, // IA32_STAR
     0xc000_0082, // IA32_LSTAR
@@ -48,8 +57,8 @@ const SAVED_MSR_INDICES = [_]u32{
     0xc000_0084, // IA32_FMASK
     0xc000_0102, // IA32_KERNEL_GS_BASE
     0xc000_0103, // IA32_TSC_AUX
-    0x4b56_4d00, // MSR_KVM_WALL_CLOCK_NEW
-    0x4b56_4d01, // MSR_KVM_SYSTEM_TIME_NEW
+    MSR_KVM_WALL_CLOCK_NEW,
+    MSR_KVM_SYSTEM_TIME_NEW,
 };
 const MAX_LOAD_MSRS: usize = 64;
 
@@ -90,6 +99,8 @@ fn captureGuestMsrs(vcpu: kvm.Vcpu, out: []kvm.MsrEntry) usize {
 
 fn restoreGuestMsrs(vcpu: kvm.Vcpu, msrs: []const kvm.MsrEntry) void {
     for (msrs) |entry| {
+        // sregs.apic_base is restored before KVM_SET_LAPIC; avoid overwriting it afterwards.
+        if (entry.index == MSR_IA32_APIC_BASE) continue;
         var buf: SingleMsrBuf = .{
             .header = .{ .nmsrs = 1, .pad = 0 },
             .entry = .{ .index = entry.index, .reserved = 0, .data = entry.data },
@@ -531,6 +542,21 @@ pub const MicroVm = struct {
             state.pit2 = &pit2_buf;
         }
 
+        var clock_buf: snapshot_v2.ClockData = .{};
+        const clock_rc = linux.ioctl(
+            self.vm.fd,
+            snapshot_v2.KVM_GET_CLOCK,
+            @intFromPtr(&clock_buf),
+        );
+        if (linux.errno(clock_rc) == .SUCCESS) {
+            state.clock = clock_buf;
+        } else {
+            std.debug.print(
+                "[balloon] warning: KVM_GET_CLOCK failed (errno={s})\n",
+                .{@tagName(linux.errno(clock_rc))},
+            );
+        }
+
         const stats = try snapshot_v2.save(path, state, self.mem.bytes, null);
         const elapsed_ns = monotonicNs() -| start_ns;
         const elapsed_ms = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, std.time.ns_per_ms);
@@ -559,8 +585,11 @@ pub const MicroVm = struct {
             .pit2 = &pit2_buf,
         });
 
-        // CRITICAL ORDERING: CPUID MUST be applied before setSregs/setMsrs.
+        // KVM restore order: CPUID -> sregs (sets x2APIC bit in APIC_BASE) ->
+        // irqchip -> pit2 -> lapic -> KVM_SET_CLOCK -> MSRs (IA32_TSC before
+        // IA32_TSC_DEADLINE and MSR_KVM_SYSTEM_TIME_NEW) -> regs.
         self.applyVcpuCpuid(self.vcpu, 0);
+        try self.vcpu.setSregs(loaded.sregs);
 
         if (self.has_irqchip) {
             var i: usize = 0;
@@ -587,7 +616,26 @@ pub const MicroVm = struct {
             }
         }
 
-        try self.vcpu.setSregs(loaded.sregs);
+        if (loaded.clock) |clk| {
+            // Clear output-only flags (e.g. KVM_CLOCK_TSC_STABLE) so KVM_SET_CLOCK accepts it.
+            var set_clk: snapshot_v2.ClockData = .{
+                .clock = clk.clock,
+                .flags = 0,
+                .pad = @splat(0),
+            };
+            const clk_rc = linux.ioctl(
+                self.vm.fd,
+                snapshot_v2.KVM_SET_CLOCK,
+                @intFromPtr(&set_clk),
+            );
+            if (linux.errno(clk_rc) != .SUCCESS) {
+                std.debug.print(
+                    "[balloon] warning: KVM_SET_CLOCK failed (errno={s})\n",
+                    .{@tagName(linux.errno(clk_rc))},
+                );
+            }
+        }
+
         if (loaded.msr_count > 0) {
             restoreGuestMsrs(self.vcpu, msrs_buf[0..loaded.msr_count]);
         }
@@ -1646,15 +1694,26 @@ test "SingleMsrBuf ABI and SAVED_MSR_INDICES list are valid" {
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(SingleMsrBuf, "entry"));
     try std.testing.expect(SAVED_MSR_INDICES.len <= MAX_LOAD_MSRS);
 
-    var seen_wall_clock = false;
-    var seen_system_time = false;
+    var tsc_idx: ?usize = null;
+    var tsc_deadline_idx: ?usize = null;
+    var apic_base_idx: ?usize = null;
+    var wall_clock_idx: ?usize = null;
+    var system_time_idx: ?usize = null;
     for (SAVED_MSR_INDICES, 0..) |idx, i| {
-        if (idx == 0x4b56_4d00) seen_wall_clock = true;
-        if (idx == 0x4b56_4d01) seen_system_time = true;
+        if (idx == MSR_IA32_TSC) tsc_idx = i;
+        if (idx == MSR_IA32_TSC_DEADLINE) tsc_deadline_idx = i;
+        if (idx == MSR_IA32_APIC_BASE) apic_base_idx = i;
+        if (idx == MSR_KVM_WALL_CLOCK_NEW) wall_clock_idx = i;
+        if (idx == MSR_KVM_SYSTEM_TIME_NEW) system_time_idx = i;
         for (SAVED_MSR_INDICES[i + 1 ..]) |other| {
             try std.testing.expect(idx != other);
         }
     }
-    try std.testing.expect(seen_wall_clock);
-    try std.testing.expect(seen_system_time);
+    try std.testing.expect(tsc_idx != null);
+    try std.testing.expect(tsc_deadline_idx != null);
+    try std.testing.expect(apic_base_idx != null);
+    try std.testing.expect(wall_clock_idx != null);
+    try std.testing.expect(system_time_idx != null);
+    try std.testing.expect(tsc_idx.? < tsc_deadline_idx.?);
+    try std.testing.expect(tsc_idx.? < system_time_idx.?);
 }
