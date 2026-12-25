@@ -64,6 +64,7 @@ pub const allowed_syscalls = [_]linux.SYS{
     .brk,
     .rt_sigaction,
     .rt_sigreturn,
+    .sigaltstack,
     .ioctl,
     .pread64,
     .pwrite64,
