@@ -131,14 +131,14 @@ EOF
     elapsed_s="$(awk -v s="${start_ns}" -v e="${end_ns}" 'BEGIN { printf "%.2f", (e - s) / 1e9 }')"
 
     local summary_line mmio_exits io_exits
-    summary_line="$(grep -E '^\[balloon\] action=' "${log_file}" | tail -n 1 || true)"
+    summary_line="$(grep -aE '^\[balloon\] action=' "${log_file}" | tr -d '\r' | tail -n 1 || true)"
     mmio_exits="$(echo "${summary_line}" | sed -n 's/.*mmio_exits=\([0-9]*\).*/\1/p')"
     io_exits="$(echo "${summary_line}" | sed -n 's/.*io_exits=\([0-9]*\).*/\1/p')"
 
     echo "  exit_code:   ${rc} (wall: ${elapsed_s}s)"
     echo "  io_exits:    ${io_exits:-n/a}"
     echo "  mmio_exits:  ${mmio_exits:-n/a}"
-    grep -E 'copied|bytes|async virtio|\[balloon\] action=' "${log_file}" | sed 's/^/  | /' || true
+    grep -aE 'copied|bytes|async virtio|\[balloon\] action=' "${log_file}" | tr -d '\r' | sed 's/^/  | /' || true
     echo
 }
 
