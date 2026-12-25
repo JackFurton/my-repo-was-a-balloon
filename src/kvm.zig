@@ -298,6 +298,7 @@ pub const KvmError = error{
     DeviceNotFound,
     UnsupportedApiVersion,
     Interrupted,
+    Again,
     IoctlFailed,
     MmapFailed,
     UnexpectedErrno,
@@ -310,6 +311,7 @@ fn checkSyscall(rc: usize) KvmError!usize {
         .ACCES, .PERM => error.PermissionDenied,
         .NOENT, .NODEV => error.DeviceNotFound,
         .INTR => error.Interrupted,
+        .AGAIN => error.Again,
         .NOMEM => error.MmapFailed,
         else => error.IoctlFailed,
     };
@@ -318,7 +320,7 @@ fn checkSyscall(rc: usize) KvmError!usize {
 pub fn ioctlChecked(fd: linux.fd_t, request: u32, arg: usize) KvmError!usize {
     const rc = linux.ioctl(fd, request, arg);
     const err = linux.errno(rc);
-    if (err != .SUCCESS and err != .INTR) {
+    if (err != .SUCCESS and err != .INTR and err != .AGAIN) {
         std.debug.print(
             "[kvm] ioctl 0x{x} failed: errno={s} ({d})\n",
             .{ request, @tagName(err), @backingInt(err) },
@@ -578,9 +580,12 @@ test "KVM MP state constants match host linux/kvm.h" {
     try std.testing.expectEqual(@as(usize, 14), @backingInt(Cap.mp_state));
 }
 
-test "checkSyscall maps EINTR to error.Interrupted" {
+test "checkSyscall maps EINTR to error.Interrupted and EAGAIN to error.Again" {
     const eintr_rc: usize = @bitCast(-@as(isize, @intCast(@backingInt(linux.E.INTR))));
     try std.testing.expectError(error.Interrupted, checkSyscall(eintr_rc));
+
+    const eagain_rc: usize = @bitCast(-@as(isize, @intCast(@backingInt(linux.E.AGAIN))));
+    try std.testing.expectError(error.Again, checkSyscall(eagain_rc));
 
     const eacces_rc: usize = @bitCast(-@as(isize, @intCast(@backingInt(linux.E.ACCES))));
     try std.testing.expectError(error.PermissionDenied, checkSyscall(eacces_rc));

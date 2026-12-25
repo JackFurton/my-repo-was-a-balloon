@@ -889,7 +889,7 @@ pub const MicroVm = struct {
             if (self.io_state.isReady()) continue;
 
             const run = self.vcpu.run() catch |err| switch (err) {
-                error.Interrupted => continue,
+                error.Interrupted, error.Again => continue,
                 else => return err,
             };
             stats.exit_reason = run.exit_reason;
@@ -1079,7 +1079,7 @@ pub const MicroVm = struct {
 
         while (!@atomicLoad(bool, ap_stop, .seq_cst) and !@atomicLoad(bool, &self.quit_requested, .acquire)) {
             const run = ap.run() catch |err| switch (err) {
-                error.Interrupted => continue,
+                error.Interrupted, error.Again => continue,
                 else => {
                     std.debug.print(
                         "[balloon] vcpu {d} KVM_RUN failed: {s}\n",
