@@ -82,6 +82,7 @@ pub const allowed_syscalls = [_]linux.SYS{
     .writev,
     .clock_gettime,
     .getrandom,
+    .eventfd2,
     .clone,
     .clone3,
     .set_tid_address,

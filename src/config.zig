@@ -20,6 +20,7 @@ pub const VmConfig = struct {
     limine: ?[]const u8 = null,
     elf: ?[]const u8 = null,
     trace_resume: ?bool = null,
+    async_virtio: ?bool = null,
 };
 
 /// Parses a JSON VM configuration document into `VmConfig`.
@@ -50,7 +51,8 @@ test "parse full VmConfig" {
         \\  "load_snapshot_v2": "/tmp/load.blnsnap2",
         \\  "limine": "/tmp/duke.elf",
         \\  "elf": "zig-out/bin/guest-hello.elf",
-        \\  "trace_resume": true
+        \\  "trace_resume": true,
+        \\  "async_virtio": true
         \\}
     ;
 
@@ -75,6 +77,7 @@ test "parse full VmConfig" {
     try std.testing.expectEqualStrings("/tmp/duke.elf", cfg.limine.?);
     try std.testing.expectEqualStrings("zig-out/bin/guest-hello.elf", cfg.elf.?);
     try std.testing.expectEqual(@as(?bool, true), cfg.trace_resume);
+    try std.testing.expectEqual(@as(?bool, true), cfg.async_virtio);
 }
 
 test "parse empty and partial VmConfig defaults to null" {
@@ -99,6 +102,7 @@ test "parse empty and partial VmConfig defaults to null" {
         try std.testing.expect(cfg.limine == null);
         try std.testing.expect(cfg.elf == null);
         try std.testing.expect(cfg.trace_resume == null);
+        try std.testing.expect(cfg.async_virtio == null);
     }
 
     {

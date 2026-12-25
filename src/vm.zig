@@ -22,6 +22,7 @@ const acpi_mod = @import("acpi.zig");
 const hpet_mod = @import("hpet.zig");
 const termios_mod = @import("termios.zig");
 const mptable_mod = @import("mptable.zig");
+const irqfd_mod = @import("irqfd.zig");
 
 pub const BALLOON_MMIO_ADDR: u64 = virtio_mmio.MMIO_BASE_ADDR;
 pub const BALLOON_IRQ: u32 = 5;
@@ -379,6 +380,149 @@ const SpinLock = struct {
     }
 };
 
+const AsyncVirtio = struct {
+    blk_kick_fd: linux.fd_t = -1,
+    blk_irq_fd: linux.fd_t = -1,
+    net_rx_kick_fd: linux.fd_t = -1,
+    net_tx_kick_fd: linux.fd_t = -1,
+    net_irq_fd: linux.fd_t = -1,
+    stop_fd: linux.fd_t = -1,
+
+    fn blkIoEvent(self: AsyncVirtio) irqfd_mod.IoEventFd {
+        return .{
+            .datamatch = 0,
+            .addr = BLK_MMIO_ADDR + virtio_mmio.REG_QUEUE_NOTIFY,
+            .len = 4,
+            .fd = self.blk_kick_fd,
+            .flags = irqfd_mod.KVM_IOEVENTFD_FLAG_DATAMATCH,
+        };
+    }
+
+    fn netRxIoEvent(self: AsyncVirtio) irqfd_mod.IoEventFd {
+        return .{
+            .datamatch = virtio_net.NetDevice.QUEUE_RX,
+            .addr = NET_MMIO_ADDR + virtio_mmio.REG_QUEUE_NOTIFY,
+            .len = 4,
+            .fd = self.net_rx_kick_fd,
+            .flags = irqfd_mod.KVM_IOEVENTFD_FLAG_DATAMATCH,
+        };
+    }
+
+    fn netTxIoEvent(self: AsyncVirtio) irqfd_mod.IoEventFd {
+        return .{
+            .datamatch = virtio_net.NetDevice.QUEUE_TX,
+            .addr = NET_MMIO_ADDR + virtio_mmio.REG_QUEUE_NOTIFY,
+            .len = 4,
+            .fd = self.net_tx_kick_fd,
+            .flags = irqfd_mod.KVM_IOEVENTFD_FLAG_DATAMATCH,
+        };
+    }
+
+    fn blkIrqFd(self: AsyncVirtio) irqfd_mod.IrqFd {
+        return .{
+            .fd = @intCast(self.blk_irq_fd),
+            .gsi = BLK_IRQ,
+            .flags = 0,
+        };
+    }
+
+    fn netIrqFd(self: AsyncVirtio) irqfd_mod.IrqFd {
+        return .{
+            .fd = @intCast(self.net_irq_fd),
+            .gsi = NET_IRQ,
+            .flags = 0,
+        };
+    }
+
+    fn setup(vm_fd: linux.fd_t) !AsyncVirtio {
+        const flags = irqfd_mod.EFD_NONBLOCK | irqfd_mod.EFD_CLOEXEC;
+        var self: AsyncVirtio = .{};
+
+        self.blk_kick_fd = try irqfd_mod.eventfd2(0, flags);
+        errdefer irqfd_mod.close(self.blk_kick_fd);
+        self.blk_irq_fd = try irqfd_mod.eventfd2(0, flags);
+        errdefer irqfd_mod.close(self.blk_irq_fd);
+        self.net_rx_kick_fd = try irqfd_mod.eventfd2(0, flags);
+        errdefer irqfd_mod.close(self.net_rx_kick_fd);
+        self.net_tx_kick_fd = try irqfd_mod.eventfd2(0, flags);
+        errdefer irqfd_mod.close(self.net_tx_kick_fd);
+        self.net_irq_fd = try irqfd_mod.eventfd2(0, flags);
+        errdefer irqfd_mod.close(self.net_irq_fd);
+        self.stop_fd = try irqfd_mod.eventfd2(0, flags);
+        errdefer irqfd_mod.close(self.stop_fd);
+
+        try irqfd_mod.registerIrqFd(vm_fd, self.blkIrqFd());
+        errdefer irqfd_mod.unregisterIrqFd(vm_fd, self.blkIrqFd()) catch {};
+        try irqfd_mod.registerIrqFd(vm_fd, self.netIrqFd());
+        errdefer irqfd_mod.unregisterIrqFd(vm_fd, self.netIrqFd()) catch {};
+        try irqfd_mod.registerIoEventFd(vm_fd, self.blkIoEvent());
+        errdefer irqfd_mod.unregisterIoEventFd(vm_fd, self.blkIoEvent()) catch {};
+        try irqfd_mod.registerIoEventFd(vm_fd, self.netRxIoEvent());
+        errdefer irqfd_mod.unregisterIoEventFd(vm_fd, self.netRxIoEvent()) catch {};
+        try irqfd_mod.registerIoEventFd(vm_fd, self.netTxIoEvent());
+        errdefer irqfd_mod.unregisterIoEventFd(vm_fd, self.netTxIoEvent()) catch {};
+
+        return self;
+    }
+
+    fn teardown(self: *AsyncVirtio, vm_fd: linux.fd_t) void {
+        if (self.net_tx_kick_fd >= 0) irqfd_mod.unregisterIoEventFd(vm_fd, self.netTxIoEvent()) catch {};
+        if (self.net_rx_kick_fd >= 0) irqfd_mod.unregisterIoEventFd(vm_fd, self.netRxIoEvent()) catch {};
+        if (self.blk_kick_fd >= 0) irqfd_mod.unregisterIoEventFd(vm_fd, self.blkIoEvent()) catch {};
+        if (self.net_irq_fd >= 0) irqfd_mod.unregisterIrqFd(vm_fd, self.netIrqFd()) catch {};
+        if (self.blk_irq_fd >= 0) irqfd_mod.unregisterIrqFd(vm_fd, self.blkIrqFd()) catch {};
+
+        inline for (.{
+            &self.blk_kick_fd,
+            &self.blk_irq_fd,
+            &self.net_rx_kick_fd,
+            &self.net_tx_kick_fd,
+            &self.net_irq_fd,
+            &self.stop_fd,
+        }) |fd_ptr| {
+            if (fd_ptr.* >= 0) {
+                irqfd_mod.close(fd_ptr.*);
+                fd_ptr.* = -1;
+            }
+        }
+    }
+};
+
+fn serviceAsyncKick(
+    comptime Device: type,
+    mmio: *virtio_mmio.MmioTransport(Device),
+    dev: *Device,
+    queue_idx: u32,
+    guest_mem: []u8,
+    io_lock: *SpinLock,
+    kick_fd: linux.fd_t,
+    irq_fd: linux.fd_t,
+    wake_tap_rx: ?*IoWakeState,
+) bool {
+    _ = irqfd_mod.drain(kick_fd) catch return false;
+
+    io_lock.lock();
+    mmio.device = dev;
+    const completed = mmio.device.handleQueue(queue_idx, &mmio.queues[queue_idx], guest_mem);
+    if (completed) {
+        mmio.interrupt_status |= virtio_mmio.INT_VRING;
+    }
+    if (wake_tap_rx) |io_state| {
+        if (@atomicLoad(bool, &io_state.tap_paused, .acquire) and
+            rxQueueCanAccept(&mmio.queues[queue_idx], guest_mem))
+        {
+            @atomicStore(bool, &io_state.tap_paused, false, .release);
+            @atomicStore(bool, &io_state.io_ready, true, .seq_cst);
+        }
+    }
+    io_lock.unlock();
+
+    if (completed) {
+        irqfd_mod.signal(irq_fd, 1) catch {};
+    }
+    return completed;
+}
+
 const IoAction = enum {
     none,
     poweroff,
@@ -441,6 +585,7 @@ pub const MicroVm = struct {
     trace_run_err_count: usize = 0,
     escape_state: termios_mod.EscapeState = .{},
     enable_jail: bool = false,
+    async_virtio: bool = false,
     cpu_count: u32 = 1,
     bsp_cpuid_applied: bool = false,
     io_lock: SpinLock = .{},
@@ -1279,6 +1424,67 @@ pub const MicroVm = struct {
         }
     }
 
+    fn virtioWorkerLoop(self: *MicroVm, av: AsyncVirtio) void {
+        var fds = [_]linux.pollfd{
+            .{ .fd = av.blk_kick_fd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = av.net_rx_kick_fd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = av.net_tx_kick_fd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = av.stop_fd, .events = linux.POLL.IN, .revents = 0 },
+        };
+
+        while (true) {
+            for (&fds) |*pfd| pfd.revents = 0;
+            const rc = linux.poll(&fds, fds.len, -1);
+            const err = linux.errno(rc);
+            if (err == .INTR) continue;
+            if (err != .SUCCESS) return;
+
+            if (fds[3].revents & (linux.POLL.IN | linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL) != 0) {
+                _ = irqfd_mod.drain(av.stop_fd) catch {};
+                return;
+            }
+            if (fds[0].revents & linux.POLL.IN != 0) {
+                _ = serviceAsyncKick(
+                    virtio_blk.BlkDevice,
+                    &self.blk_mmio,
+                    &self.blk,
+                    0,
+                    self.mem.bytes,
+                    &self.io_lock,
+                    av.blk_kick_fd,
+                    av.blk_irq_fd,
+                    null,
+                );
+            }
+            if (fds[1].revents & linux.POLL.IN != 0) {
+                _ = serviceAsyncKick(
+                    virtio_net.NetDevice,
+                    &self.net_mmio,
+                    &self.net,
+                    virtio_net.NetDevice.QUEUE_RX,
+                    self.mem.bytes,
+                    &self.io_lock,
+                    av.net_rx_kick_fd,
+                    av.net_irq_fd,
+                    &self.io_state,
+                );
+            }
+            if (fds[2].revents & linux.POLL.IN != 0) {
+                _ = serviceAsyncKick(
+                    virtio_net.NetDevice,
+                    &self.net_mmio,
+                    &self.net,
+                    virtio_net.NetDevice.QUEUE_TX,
+                    self.mem.bytes,
+                    &self.io_lock,
+                    av.net_tx_kick_fd,
+                    av.net_irq_fd,
+                    null,
+                );
+            }
+        }
+    }
+
     fn runLoop(self: *MicroVm) kvm.KvmError!RunStats {
         if (self.interactive_serial) {
             std.debug.print("[balloon] serial console active (Ctrl-A x to quit)\n", .{});
@@ -1319,6 +1525,40 @@ pub const MicroVm = struct {
         }
         defer if (sigusr1_installed) {
             _ = linux.sigaction(.USR1, &old_sigusr1, null);
+        };
+
+        var async_virtio_state: ?AsyncVirtio = if (self.async_virtio and self.has_irqchip)
+            AsyncVirtio.setup(self.vm.fd) catch |err| blk: {
+                std.debug.print(
+                    "[balloon] warning: async virtio setup failed ({s}), falling back to sync MMIO\n",
+                    .{@errorName(err)},
+                );
+                break :blk null;
+            }
+        else
+            null;
+        defer if (async_virtio_state) |*av| av.teardown(self.vm.fd);
+
+        var virtio_thread: ?std.Thread = null;
+        if (async_virtio_state) |*av| {
+            virtio_thread = std.Thread.spawn(.{}, virtioWorkerLoop, .{ self, av.* }) catch |err| blk: {
+                std.debug.print(
+                    "[balloon] warning: async virtio worker spawn failed ({s}), falling back to sync MMIO\n",
+                    .{@errorName(err)},
+                );
+                av.teardown(self.vm.fd);
+                async_virtio_state = null;
+                break :blk null;
+            };
+            if (virtio_thread != null) {
+                std.debug.print("[balloon] async virtio enabled (ioeventfd + irqfd for blk/net)\n", .{});
+            }
+        }
+        defer if (virtio_thread) |t| {
+            if (async_virtio_state) |*av| {
+                irqfd_mod.signal(av.stop_fd, 1) catch {};
+            }
+            t.join();
         };
 
         if (self.enable_jail) {
@@ -1931,4 +2171,81 @@ test "SingleMsrBuf ABI and SAVED_MSR_INDICES list are valid" {
     try std.testing.expect(system_time_idx != null);
     try std.testing.expect(tsc_idx.? < tsc_deadline_idx.?);
     try std.testing.expect(tsc_idx.? < system_time_idx.?);
+}
+
+test "serviceAsyncKick drains kick eventfd, executes virtio-blk queue, and signals irq_fd" {
+    const flags = irqfd_mod.EFD_NONBLOCK | irqfd_mod.EFD_CLOEXEC;
+    const kick_fd = try irqfd_mod.eventfd2(0, flags);
+    defer irqfd_mod.close(kick_fd);
+    const irq_fd = try irqfd_mod.eventfd2(0, flags);
+    defer irqfd_mod.close(irq_fd);
+
+    var disk: [4096]u8 = @splat(0);
+    var blk: virtio_blk.BlkDevice = .{
+        .backing = .{ .memory = &disk },
+        .size_bytes = disk.len,
+    };
+    var blk_mmio = virtio_mmio.MmioTransport(virtio_blk.BlkDevice).init(&blk, BLK_MMIO_ADDR, BLK_IRQ);
+    var guest_mem: [8192]u8 = @splat(0);
+    var io_lock: SpinLock = .{};
+
+    var q = &blk_mmio.queues[0];
+    q.size = 8;
+    q.ready = true;
+    q.desc_addr = 0x000;
+    q.avail_addr = 0x100;
+    q.used_addr = 0x200;
+
+    // Empty kick: drains kick_fd, sets no interrupt status, does not signal irq_fd.
+    try irqfd_mod.signal(kick_fd, 1);
+    try std.testing.expect(!serviceAsyncKick(
+        virtio_blk.BlkDevice,
+        &blk_mmio,
+        &blk,
+        0,
+        &guest_mem,
+        &io_lock,
+        kick_fd,
+        irq_fd,
+        null,
+    ));
+    try std.testing.expectEqual(@as(u32, 0), blk_mmio.interrupt_status);
+    try std.testing.expectError(error.WouldBlock, irqfd_mod.drain(kick_fd));
+    try std.testing.expectError(error.WouldBlock, irqfd_mod.drain(irq_fd));
+
+    // Real write request through eventfd2 -> handleQueue -> interrupt_status -> irq_fd.
+    const msg = "async-blk-ok!";
+    const hdr_w = virtio_blk.ReqHeader{ .req_type = virtio_blk.VIRTIO_BLK_T_OUT, .reserved = 0, .sector = 1 };
+    @memcpy(guest_mem[0x400..0x410], std.mem.asBytes(&hdr_w));
+    @memcpy(guest_mem[0x500 .. 0x500 + msg.len], msg);
+    guest_mem[0x600] = 0xFF;
+
+    const d0 = virtio_queue.Desc{ .addr = 0x400, .len = 16, .flags = virtio_queue.VRING_DESC_F_NEXT, .next = 1 };
+    const d1 = virtio_queue.Desc{ .addr = 0x500, .len = msg.len, .flags = virtio_queue.VRING_DESC_F_NEXT, .next = 2 };
+    const d2 = virtio_queue.Desc{ .addr = 0x600, .len = 1, .flags = virtio_queue.VRING_DESC_F_WRITE, .next = 0 };
+    @memcpy(guest_mem[0..16], std.mem.asBytes(&d0));
+    @memcpy(guest_mem[16..32], std.mem.asBytes(&d1));
+    @memcpy(guest_mem[32..48], std.mem.asBytes(&d2));
+
+    std.mem.writeInt(u16, guest_mem[0x102..][0..2], 1, .little);
+    std.mem.writeInt(u16, guest_mem[0x104..][0..2], 0, .little);
+
+    try irqfd_mod.signal(kick_fd, 1);
+    try std.testing.expect(serviceAsyncKick(
+        virtio_blk.BlkDevice,
+        &blk_mmio,
+        &blk,
+        0,
+        &guest_mem,
+        &io_lock,
+        kick_fd,
+        irq_fd,
+        null,
+    ));
+    try std.testing.expectEqual(virtio_blk.VIRTIO_BLK_S_OK, guest_mem[0x600]);
+    try std.testing.expectEqualStrings(msg, disk[512 .. 512 + msg.len]);
+    try std.testing.expectEqual(virtio_mmio.INT_VRING, blk_mmio.interrupt_status);
+    try std.testing.expectEqual(@as(u64, 1), blk.requests_served);
+    try std.testing.expectEqual(@as(u64, 1), try irqfd_mod.drain(irq_fd));
+    try std.testing.expectError(error.WouldBlock, irqfd_mod.drain(kick_fd));
 }

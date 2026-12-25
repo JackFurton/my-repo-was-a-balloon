@@ -49,6 +49,7 @@ fn printUsage() void {
         \\  --mac <addr>         Set virtio-net guest MAC (xx:xx:xx:xx:xx:xx)
         \\  --cpus <N>           Number of guest vCPUs (1..16, default: 1)
         \\  --jail               Enable seccomp-bpf syscall allowlist before KVM_RUN
+        \\  --async-virtio       Use ioeventfd + irqfd fast path for virtio-blk/virtio-net
         \\  --save-snapshot <p>     Save VM snapshot on exit (BLNSNAP1 format)
         \\  --load-snapshot <p>     Restore and resume VM from a BLNSNAP1 snapshot file
         \\  --save-snapshot-v2 <p>  Save sparse VM snapshot on exit (BLNSNAP2 format)
@@ -174,6 +175,7 @@ pub fn main(init: std.process.Init) !void {
     var balloon_mib: usize = 0;
     var cpu_count: u32 = 1;
     var enable_jail = false;
+    var async_virtio = false;
     var trace_resume = false;
     var limine_path: ?[]const u8 = null;
 
@@ -240,6 +242,7 @@ pub fn main(init: std.process.Init) !void {
             }
             if (cfg.api_sock) |v| api_sock_path = v;
             if (cfg.jail) |v| enable_jail = v;
+            if (cfg.async_virtio) |v| async_virtio = v;
             if (cfg.save_snapshot_v2) |v| save_snap_v2_path = v;
             if (cfg.trace_resume) |v| trace_resume = v;
         } else if (std.mem.eql(u8, arg, "--mode")) {
@@ -271,6 +274,8 @@ pub fn main(init: std.process.Init) !void {
             }
         } else if (std.mem.eql(u8, arg, "--jail")) {
             enable_jail = true;
+        } else if (std.mem.eql(u8, arg, "--async-virtio")) {
+            async_virtio = true;
         } else if (std.mem.eql(u8, arg, "--trace-resume")) {
             trace_resume = true;
         } else if (std.mem.eql(u8, arg, "--kernel")) {
@@ -369,6 +374,7 @@ pub fn main(init: std.process.Init) !void {
     defer microvm.deinit();
     microvm.cpu_count = cpu_count;
     microvm.enable_jail = enable_jail;
+    microvm.async_virtio = async_virtio;
     microvm.trace_resume = trace_resume;
 
     if (disk_path) |p| {
