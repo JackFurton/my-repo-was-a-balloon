@@ -5,6 +5,7 @@ const linux = std.os.linux;
 const kvm = @import("kvm.zig");
 const vm_mod = @import("vm.zig");
 const snapshot_mod = @import("snapshot.zig");
+const snapshot_v2 = @import("snapshot_v2.zig");
 const ctl_client = @import("ctl_client.zig");
 const virtio_net = @import("virtio/net.zig");
 
@@ -18,6 +19,7 @@ const Action = enum {
     linux,
     limine,
     restore,
+    restore_v2,
     check,
 };
 
@@ -43,12 +45,14 @@ fn printUsage() void {
         \\  --mac <addr>         Set virtio-net guest MAC (xx:xx:xx:xx:xx:xx)
         \\  --cpus <N>           Number of guest vCPUs (1..16, default: 1)
         \\  --jail               Enable seccomp-bpf syscall allowlist before KVM_RUN
-        \\  --save-snapshot <p>  Save VM snapshot on exit (BLNSNAP1 format)
-        \\  --load-snapshot <p>  Restore and resume VM from a snapshot file
-        \\  --cmdline <string>   Kernel command line (default: "{s}")
-        \\  --memory <MiB>       Guest RAM size in MiB (default: {d})
-        \\  --balloon <MiB>      Initial virtio-balloon inflate target in MiB (default: 0)
-        \\  --api-sock <path>    UNIX control socket (status, inflate, deflate, set, snapshot, quit)
+        \\  --save-snapshot <p>     Save VM snapshot on exit (BLNSNAP1 format)
+        \\  --load-snapshot <p>     Restore and resume VM from a BLNSNAP1 snapshot file
+        \\  --save-snapshot-v2 <p>  Save sparse VM snapshot on exit (BLNSNAP2 format)
+        \\  --load-snapshot-v2 <p>  Restore and resume VM from a BLNSNAP2 snapshot file
+        \\  --cmdline <string>      Kernel command line (default: "{s}")
+        \\  --memory <MiB>          Guest RAM size in MiB (default: {d})
+        \\  --balloon <MiB>         Initial virtio-balloon inflate target in MiB (default: 0)
+        \\  --api-sock <path>       UNIX control socket (status, inflate, deflate, set, snapshot, snapshot-v2, quit)
         \\
     , .{ DEFAULT_CMDLINE, DEFAULT_MEM_MIB });
 }
@@ -99,7 +103,10 @@ fn writeStdout(bytes: []const u8) void {
 
 fn runCtl(args: []const []const u8) noreturn {
     if (args.len < 4) {
-        std.debug.print("error: usage: balloon ctl <sock> <command...>\n", .{});
+        std.debug.print(
+            "error: usage: balloon ctl <sock> <status|inflate|deflate|set|snapshot|snapshot-v2|quit> [arg]\n",
+            .{},
+        );
         std.process.exit(1);
     }
 
@@ -154,6 +161,8 @@ pub fn main(init: std.process.Init) !void {
     var mac_addr: ?[6]u8 = null;
     var save_snap_path: ?[]const u8 = null;
     var load_snap_path: ?[]const u8 = null;
+    var save_snap_v2_path: ?[]const u8 = null;
+    var load_snap_v2_path: ?[]const u8 = null;
     var api_sock_path: ?[]const u8 = null;
     var cmdline: []const u8 = DEFAULT_CMDLINE;
     var mem_mib: usize = DEFAULT_MEM_MIB;
@@ -221,6 +230,11 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--load-snapshot")) {
             load_snap_path = nextArg(args, &i, "--load-snapshot");
             action = .restore;
+        } else if (std.mem.eql(u8, arg, "--save-snapshot-v2")) {
+            save_snap_v2_path = nextArg(args, &i, "--save-snapshot-v2");
+        } else if (std.mem.eql(u8, arg, "--load-snapshot-v2")) {
+            load_snap_v2_path = nextArg(args, &i, "--load-snapshot-v2");
+            action = .restore_v2;
         } else if (std.mem.eql(u8, arg, "--api-sock")) {
             api_sock_path = nextArg(args, &i, "--api-sock");
         } else if (std.mem.eql(u8, arg, "--cmdline")) {
@@ -269,10 +283,16 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    const enable_irqchip = (action == .linux or action == .limine or action == .restore);
+    const enable_irqchip = (action == .linux or action == .limine or action == .restore or action == .restore_v2);
     const effective_mem_bytes: usize = if (action == .restore) blk: {
         const snap_size = snapshot_mod.peekMemSize(load_snap_path.?) catch |err| {
             std.debug.print("error: failed to read snapshot header `{s}`: {s}\n", .{ load_snap_path.?, @errorName(err) });
+            std.process.exit(1);
+        };
+        break :blk @intCast(snap_size);
+    } else if (action == .restore_v2) blk: {
+        const snap_size = snapshot_v2.peekMemSize(load_snap_v2_path.?) catch |err| {
+            std.debug.print("error: failed to read BLNSNAP2 snapshot header `{s}`: {s}\n", .{ load_snap_v2_path.?, @errorName(err) });
             std.process.exit(1);
         };
         break :blk @intCast(snap_size);
@@ -347,6 +367,7 @@ pub fn main(init: std.process.Init) !void {
             break :blk microvm.bootLimine(image);
         },
         .restore => microvm.resumeSnapshot(load_snap_path.?),
+        .restore_v2 => microvm.resumeSnapshotV2(load_snap_v2_path.?),
         .check => unreachable,
     } catch |err| {
         printError(err);
@@ -360,12 +381,19 @@ pub fn main(init: std.process.Init) !void {
         };
     }
 
+    if (save_snap_v2_path) |p| {
+        _ = microvm.saveSnapshotV2(p) catch |err| {
+            std.debug.print("error: failed to save BLNSNAP2 snapshot `{s}`: {s}\n", .{ p, @errorName(err) });
+            std.process.exit(1);
+        };
+    }
+
     std.debug.print(
         \\[balloon] action={s} mem={d}MiB exit={s} io_exits={d} mmio_exits={d} serial_bytes={d} rip=0x{x} rax=0x{x}
         \\
     , .{
         @tagName(action),
-        mem_mib,
+        effective_mem_bytes / (1024 * 1024),
         @tagName(stats.exit_reason),
         stats.io_exits,
         stats.mmio_exits,

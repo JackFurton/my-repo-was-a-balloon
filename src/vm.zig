@@ -15,6 +15,7 @@ const virtio_rng = @import("virtio/rng.zig");
 const virtio_net = @import("virtio/net.zig");
 const control_mod = @import("control.zig");
 const snapshot_mod = @import("snapshot.zig");
+const snapshot_v2 = @import("snapshot_v2.zig");
 const limine_mod = @import("limine.zig");
 const seccomp_mod = @import("seccomp.zig");
 const acpi_mod = @import("acpi.zig");
@@ -32,6 +33,70 @@ pub const NET_MMIO_ADDR: u64 = virtio_mmio.MMIO_BASE_ADDR + 3 * virtio_mmio.MMIO
 pub const NET_IRQ: u32 = 8;
 
 const PAGES_PER_MIB: u32 = (1024 * 1024) / 4096;
+
+const SAVED_MSR_INDICES = [_]u32{
+    0x0000_0010, // IA32_TSC
+    0x0000_0174, // IA32_SYSENTER_CS
+    0x0000_0175, // IA32_SYSENTER_ESP
+    0x0000_0176, // IA32_SYSENTER_EIP
+    0x0000_01a0, // IA32_MISC_ENABLE
+    0x0000_0277, // IA32_PAT
+    0xc000_0080, // IA32_EFER
+    0xc000_0081, // IA32_STAR
+    0xc000_0082, // IA32_LSTAR
+    0xc000_0083, // IA32_CSTAR
+    0xc000_0084, // IA32_FMASK
+    0xc000_0102, // IA32_KERNEL_GS_BASE
+    0xc000_0103, // IA32_TSC_AUX
+    0x4b56_4d00, // MSR_KVM_WALL_CLOCK_NEW
+    0x4b56_4d01, // MSR_KVM_SYSTEM_TIME_NEW
+};
+const MAX_LOAD_MSRS: usize = 64;
+
+const SingleMsrBuf = extern struct {
+    header: kvm.Msrs = .{ .nmsrs = 1, .pad = 0 },
+    entry: kvm.MsrEntry = .{},
+};
+
+comptime {
+    if (@sizeOf(SingleMsrBuf) != 24) @compileError("SingleMsrBuf must be 24 bytes");
+    if (@offsetOf(SingleMsrBuf, "entry") != 8) @compileError("SingleMsrBuf.entry offset mismatch");
+}
+
+fn monotonicNs() u64 {
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    if (linux.errno(linux.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) return 0;
+    const sec: u64 = if (ts.sec > 0) @intCast(ts.sec) else 0;
+    const nsec: u64 = if (ts.nsec > 0) @intCast(ts.nsec) else 0;
+    return sec *| std.time.ns_per_s +| nsec;
+}
+
+fn captureGuestMsrs(vcpu: kvm.Vcpu, out: []kvm.MsrEntry) usize {
+    var count: usize = 0;
+    for (SAVED_MSR_INDICES) |idx| {
+        if (count >= out.len) break;
+        var buf: SingleMsrBuf = .{
+            .header = .{ .nmsrs = 1, .pad = 0 },
+            .entry = .{ .index = idx, .reserved = 0, .data = 0 },
+        };
+        const rc = linux.ioctl(vcpu.fd, kvm.ioctls.GET_MSRS, @intFromPtr(&buf));
+        if (linux.errno(rc) == .SUCCESS and rc == 1) {
+            out[count] = buf.entry;
+            count += 1;
+        }
+    }
+    return count;
+}
+
+fn restoreGuestMsrs(vcpu: kvm.Vcpu, msrs: []const kvm.MsrEntry) void {
+    for (msrs) |entry| {
+        var buf: SingleMsrBuf = .{
+            .header = .{ .nmsrs = 1, .pad = 0 },
+            .entry = .{ .index = entry.index, .reserved = 0, .data = entry.data },
+        };
+        _ = linux.ioctl(vcpu.fd, kvm.ioctls.SET_MSRS, @intFromPtr(&buf));
+    }
+}
 
 pub const BootMode = enum {
     long64,
@@ -411,6 +476,138 @@ pub const MicroVm = struct {
         return self.runLoop();
     }
 
+    pub fn saveSnapshotV2(
+        self: *MicroVm,
+        path: []const u8,
+    ) (kvm.KvmError || snapshot_v2.SnapshotError)!snapshot_v2.SaveStats {
+        const start_ns = monotonicNs();
+
+        const regs = try self.vcpu.getRegs();
+        const sregs = try self.vcpu.getSregs();
+
+        var msrs_buf: [SAVED_MSR_INDICES.len]kvm.MsrEntry = @splat(.{});
+        const msr_count = captureGuestMsrs(self.vcpu, &msrs_buf);
+
+        var irqchips_buf: [snapshot_v2.MAX_IRQCHIPS]snapshot_v2.IrqchipState = @splat(.{});
+        var lapic_buf: snapshot_v2.LapicState = .{};
+        var pit2_buf: snapshot_v2.PitState2 = .{};
+
+        var state: snapshot_v2.SnapshotState = .{
+            .regs = regs,
+            .sregs = sregs,
+            .mem_size = self.mem.bytes.len,
+            .balloon_num_pages = self.balloon.num_pages,
+            .balloon_actual = self.balloon.actual,
+            .msrs = msrs_buf[0..msr_count],
+        };
+
+        if (self.has_irqchip) {
+            const chip_ids = [snapshot_v2.MAX_IRQCHIPS]u32{
+                snapshot_v2.KVM_IRQCHIP_PIC_MASTER,
+                snapshot_v2.KVM_IRQCHIP_PIC_SLAVE,
+                snapshot_v2.KVM_IRQCHIP_IOAPIC,
+            };
+            for (chip_ids, 0..) |chip_id, idx| {
+                irqchips_buf[idx].chip_id = chip_id;
+                _ = try kvm.ioctlChecked(
+                    self.vm.fd,
+                    snapshot_v2.KVM_GET_IRQCHIP,
+                    @intFromPtr(&irqchips_buf[idx]),
+                );
+            }
+            _ = try kvm.ioctlChecked(
+                self.vcpu.fd,
+                snapshot_v2.KVM_GET_LAPIC,
+                @intFromPtr(&lapic_buf),
+            );
+            _ = try kvm.ioctlChecked(
+                self.vm.fd,
+                snapshot_v2.KVM_GET_PIT2,
+                @intFromPtr(&pit2_buf),
+            );
+            state.irqchips = &irqchips_buf;
+            state.lapic = &lapic_buf;
+            state.pit2 = &pit2_buf;
+        }
+
+        const stats = try snapshot_v2.save(path, state, self.mem.bytes, null);
+        const elapsed_ns = monotonicNs() -| start_ns;
+        const elapsed_ms = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, std.time.ns_per_ms);
+        std.debug.print(
+            "[balloon] saved BLNSNAP2 {s} ({d} KiB, {d:.2} ms)\n",
+            .{ path, (stats.bytes_written + 1023) / 1024, elapsed_ms },
+        );
+        return stats;
+    }
+
+    pub fn resumeSnapshotV2(
+        self: *MicroVm,
+        path: []const u8,
+    ) (kvm.KvmError || snapshot_v2.SnapshotError)!RunStats {
+        const start_ns = monotonicNs();
+
+        var msrs_buf: [MAX_LOAD_MSRS]kvm.MsrEntry = @splat(.{});
+        var irqchips_buf: [snapshot_v2.MAX_IRQCHIPS]snapshot_v2.IrqchipState = @splat(.{});
+        var lapic_buf: snapshot_v2.LapicState = .{};
+        var pit2_buf: snapshot_v2.PitState2 = .{};
+
+        const loaded = try snapshot_v2.load(path, self.mem.bytes, .{
+            .msrs = &msrs_buf,
+            .irqchips = &irqchips_buf,
+            .lapic = &lapic_buf,
+            .pit2 = &pit2_buf,
+        });
+
+        // CRITICAL ORDERING: CPUID MUST be applied before setSregs/setMsrs.
+        self.applyVcpuCpuid(self.vcpu, 0);
+
+        if (self.has_irqchip) {
+            var i: usize = 0;
+            while (i < loaded.irqchip_count) : (i += 1) {
+                _ = try kvm.ioctlChecked(
+                    self.vm.fd,
+                    snapshot_v2.KVM_SET_IRQCHIP,
+                    @intFromPtr(&irqchips_buf[i]),
+                );
+            }
+            if (loaded.has_pit2) {
+                _ = try kvm.ioctlChecked(
+                    self.vm.fd,
+                    snapshot_v2.KVM_SET_PIT2,
+                    @intFromPtr(&pit2_buf),
+                );
+            }
+            if (loaded.has_lapic) {
+                _ = try kvm.ioctlChecked(
+                    self.vcpu.fd,
+                    snapshot_v2.KVM_SET_LAPIC,
+                    @intFromPtr(&lapic_buf),
+                );
+            }
+        }
+
+        try self.vcpu.setSregs(loaded.sregs);
+        if (loaded.msr_count > 0) {
+            restoreGuestMsrs(self.vcpu, msrs_buf[0..loaded.msr_count]);
+        }
+        try self.vcpu.setRegs(loaded.regs);
+
+        self.balloon.num_pages = loaded.header.balloon_num_pages;
+        self.balloon.actual = loaded.header.balloon_actual;
+
+        const elapsed_ns = monotonicNs() -| start_ns;
+        const elapsed_ms = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, std.time.ns_per_ms);
+        std.debug.print(
+            "[balloon] restored BLNSNAP2 {s} ({d} MiB RAM, {d:.2} ms)\n",
+            .{ path, self.mem.bytes.len / (1024 * 1024), elapsed_ms },
+        );
+
+        if (self.has_irqchip) {
+            self.interactive_serial = true;
+        }
+        return self.runLoop();
+    }
+
     pub fn attachDisk(self: *MicroVm, path: []const u8, read_only: bool) !void {
         var path_buf: [4096]u8 = undefined;
         if (path.len == 0 or path.len >= path_buf.len) return error.NameTooLong;
@@ -486,6 +683,16 @@ pub const MicroVm = struct {
                     return std.fmt.bufPrint(reply_buf, "{{\"ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)}) catch "";
                 };
                 return std.fmt.bufPrint(reply_buf, "{{\"ok\":true,\"snapshot\":\"{s}\"}}\n", .{path}) catch "";
+            },
+            .snapshot_v2 => |path| {
+                const stats = self.saveSnapshotV2(path) catch |err| {
+                    return std.fmt.bufPrint(reply_buf, "{{\"ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)}) catch "";
+                };
+                return std.fmt.bufPrint(
+                    reply_buf,
+                    "{{\"ok\":true,\"format\":\"BLNSNAP2\",\"snapshot\":\"{s}\",\"bytes\":{d},\"pages_saved\":{d},\"total_pages\":{d}}}\n",
+                    .{ path, stats.bytes_written, stats.pages_saved, stats.total_pages },
+                ) catch "";
             },
             .quit => {
                 @atomicStore(bool, &self.quit_requested, true, .release);
@@ -1428,4 +1635,22 @@ test "ensureCpuidLeaf0b repairs invalid level_type=0 on subleaf 0 and respects s
     try std.testing.expectEqual(@as(u32, 0x0100), cpuid.entries[1].ecx);
     try std.testing.expectEqual(@as(u32, 1), cpuid.entries[1].ebx);
     try std.testing.expectEqual(KVM_CPUID_FLAG_SIGNIFCANT_INDEX, cpuid.entries[1].flags);
+}
+
+test "SingleMsrBuf ABI and SAVED_MSR_INDICES list are valid" {
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(SingleMsrBuf));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(SingleMsrBuf, "entry"));
+    try std.testing.expect(SAVED_MSR_INDICES.len <= MAX_LOAD_MSRS);
+
+    var seen_wall_clock = false;
+    var seen_system_time = false;
+    for (SAVED_MSR_INDICES, 0..) |idx, i| {
+        if (idx == 0x4b56_4d00) seen_wall_clock = true;
+        if (idx == 0x4b56_4d01) seen_system_time = true;
+        for (SAVED_MSR_INDICES[i + 1 ..]) |other| {
+            try std.testing.expect(idx != other);
+        }
+    }
+    try std.testing.expect(seen_wall_clock);
+    try std.testing.expect(seen_system_time);
 }

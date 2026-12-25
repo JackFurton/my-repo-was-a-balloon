@@ -5,8 +5,9 @@
 //!   `inflate <MiB>`   -> increase virtio-balloon target by <MiB>
 //!   `deflate <MiB>`   -> decrease virtio-balloon target by <MiB>
 //!   `set <MiB>`       -> set exact virtio-balloon target in MiB
-//!   `snapshot <path>` -> save VM snapshot to <path>
-//!   `quit`            -> request clean VM shutdown
+//!   `snapshot <path>`     -> save VM snapshot (BLNSNAP1) to <path>
+//!   `snapshot-v2 <path>`  -> save sparse VM snapshot (BLNSNAP2) to <path>
+//!   `quit`                -> request clean VM shutdown
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -131,6 +132,14 @@ pub fn snapshot(sock_path: []const u8, snap_path: []const u8, reply_buf: []u8) C
     return sendCommand(sock_path, cmd, reply_buf);
 }
 
+pub fn snapshotV2(sock_path: []const u8, snap_path: []const u8, reply_buf: []u8) ClientError![]const u8 {
+    if (std.mem.trim(u8, snap_path, " \t\r\n").len == 0) return error.InvalidArgument;
+    if (std.mem.indexOfAny(u8, snap_path, "\r\n") != null) return error.InvalidArgument;
+    var cmd_buf: [MAX_CMD_LEN]u8 = undefined;
+    const cmd = std.fmt.bufPrint(&cmd_buf, "snapshot-v2 {s}", .{snap_path}) catch return error.CommandTooLong;
+    return sendCommand(sock_path, cmd, reply_buf);
+}
+
 pub fn quit(sock_path: []const u8, reply_buf: []u8) ClientError![]const u8 {
     return sendCommand(sock_path, "quit", reply_buf);
 }
@@ -145,6 +154,8 @@ test "sendCommand rejects invalid socket paths and commands" {
     try std.testing.expectError(error.InvalidArgument, sendCommand("/tmp/missing.sock", "status\nquit", &buf));
     try std.testing.expectError(error.InvalidArgument, snapshot("/tmp/missing.sock", "  ", &buf));
     try std.testing.expectError(error.InvalidArgument, snapshot("/tmp/missing.sock", "/tmp/a\nb", &buf));
+    try std.testing.expectError(error.InvalidArgument, snapshotV2("/tmp/missing.sock", "  ", &buf));
+    try std.testing.expectError(error.InvalidArgument, snapshotV2("/tmp/missing.sock", "/tmp/a\nb", &buf));
     try std.testing.expectError(error.ConnectFailed, sendCommand("/tmp/balloon-does-not-exist-987654.sock", "status", &buf));
 }
 
@@ -161,6 +172,8 @@ test "ctl_client live round-trip against ControlServer for all commands" {
         target_mib: u32 = 0,
         last_snapshot: [64]u8 = @splat(0),
         last_snapshot_len: usize = 0,
+        last_snapshot_v2: [64]u8 = @splat(0),
+        last_snapshot_v2_len: usize = 0,
         quit_requested: bool = false,
 
         pub fn handleControl(self: *@This(), cmd: control.Command, reply_buf: []u8) []const u8 {
@@ -203,6 +216,12 @@ test "ctl_client live round-trip against ControlServer for all commands" {
                     self.last_snapshot_len = n;
                     return std.fmt.bufPrint(reply_buf, "{{\"ok\":true,\"snapshot\":\"{s}\"}}\n", .{p}) catch "";
                 },
+                .snapshot_v2 => |p| {
+                    const n = @min(p.len, self.last_snapshot_v2.len);
+                    @memcpy(self.last_snapshot_v2[0..n], p[0..n]);
+                    self.last_snapshot_v2_len = n;
+                    return std.fmt.bufPrint(reply_buf, "{{\"ok\":true,\"format\":\"BLNSNAP2\",\"snapshot\":\"{s}\"}}\n", .{p}) catch "";
+                },
                 .quit => {
                     self.quit_requested = true;
                     return "{\"ok\":true,\"quitting\":true}\n";
@@ -222,6 +241,8 @@ test "ctl_client live round-trip against ControlServer for all commands" {
         set_len: usize = 0,
         snap_reply: [128]u8 = undefined,
         snap_len: usize = 0,
+        snap2_reply: [128]u8 = undefined,
+        snap2_len: usize = 0,
         status_reply: [512]u8 = undefined,
         status_len: usize = 0,
         bad_reply: [128]u8 = undefined,
@@ -243,6 +264,10 @@ test "ctl_client live round-trip against ControlServer for all commands" {
                 return;
             }).len;
             self.snap_len = (snapshot(self.sock, "/tmp/test.snap", &self.snap_reply) catch |e| {
+                self.err = e;
+                return;
+            }).len;
+            self.snap2_len = (snapshotV2(self.sock, "/tmp/test.snap2", &self.snap2_reply) catch |e| {
                 self.err = e;
                 return;
             }).len;
@@ -272,7 +297,7 @@ test "ctl_client live round-trip against ControlServer for all commands" {
         .revents = 0,
     }};
     var handled: usize = 0;
-    while (handled < 7) : (handled += 1) {
+    while (handled < 8) : (handled += 1) {
         pfd[0].revents = 0;
         const prc = linux.poll(&pfd, 1, 2000);
         try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(prc));
@@ -287,6 +312,7 @@ test "ctl_client live round-trip against ControlServer for all commands" {
     try std.testing.expectEqualStrings("{\"ok\":true,\"balloon_target_pages\":6144}\n", client.deflate_reply[0..client.deflate_len]);
     try std.testing.expectEqualStrings("{\"ok\":true,\"balloon_target_pages\":16384}\n", client.set_reply[0..client.set_len]);
     try std.testing.expectEqualStrings("{\"ok\":true,\"snapshot\":\"/tmp/test.snap\"}\n", client.snap_reply[0..client.snap_len]);
+    try std.testing.expectEqualStrings("{\"ok\":true,\"format\":\"BLNSNAP2\",\"snapshot\":\"/tmp/test.snap2\"}\n", client.snap2_reply[0..client.snap2_len]);
     try std.testing.expect(std.mem.indexOf(u8, client.status_reply[0..client.status_len], "\"mem_mib\":128") != null);
     try std.testing.expect(std.mem.indexOf(u8, client.status_reply[0..client.status_len], "\"balloon_target_pages\":16384") != null);
     try std.testing.expect(std.mem.indexOf(u8, client.status_reply[0..client.status_len], "\"serial_tx\":42") != null);
@@ -295,6 +321,7 @@ test "ctl_client live round-trip against ControlServer for all commands" {
 
     try std.testing.expectEqual(@as(u32, 64), handler.target_mib);
     try std.testing.expectEqualStrings("/tmp/test.snap", handler.last_snapshot[0..handler.last_snapshot_len]);
+    try std.testing.expectEqualStrings("/tmp/test.snap2", handler.last_snapshot_v2[0..handler.last_snapshot_v2_len]);
     try std.testing.expect(handler.quit_requested);
 }
 

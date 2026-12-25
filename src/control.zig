@@ -4,8 +4,10 @@
 //!   `status`          -> JSON snapshot of memory, balloon, block, rng, serial counters
 //!   `inflate <MiB>`   -> increase virtio-balloon target by <MiB>
 //!   `deflate <MiB>`   -> decrease virtio-balloon target by <MiB> (saturating at 0)
-//!   `set <MiB>`       -> set exact virtio-balloon target in MiB
-//!   `quit`            -> request clean VM shutdown
+//!   `set <MiB>`           -> set exact virtio-balloon target in MiB
+//!   `snapshot <path>`     -> save VM snapshot (BLNSNAP1) to <path>
+//!   `snapshot-v2 <path>`  -> save sparse VM snapshot (BLNSNAP2) to <path>
+//!   `quit`                -> request clean VM shutdown
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -16,6 +18,7 @@ pub const Command = union(enum) {
     deflate_mib: u32,
     set_mib: u32,
     snapshot: []const u8,
+    snapshot_v2: []const u8,
     quit: void,
 };
 
@@ -38,6 +41,10 @@ pub fn parseCommand(raw: []const u8) ParseError!Command {
         if (std.mem.eql(u8, verb, "snapshot")) {
             if (arg.len == 0) return error.UnknownCommand;
             return .{ .snapshot = arg };
+        }
+        if (std.mem.eql(u8, verb, "snapshot-v2")) {
+            if (arg.len == 0) return error.UnknownCommand;
+            return .{ .snapshot_v2 = arg };
         }
         const val = std.fmt.parseInt(u32, arg, 10) catch return error.InvalidNumber;
         if (std.mem.eql(u8, verb, "inflate")) return .{ .inflate_mib = val };
@@ -177,6 +184,9 @@ test "parseCommand parses valid and rejects invalid control commands" {
     try std.testing.expectEqual(Command{ .set_mib = 128 }, try parseCommand("set 128\n"));
     const snap_cmd = try parseCommand("snapshot /tmp/vm.snap\n");
     try std.testing.expectEqualStrings("/tmp/vm.snap", snap_cmd.snapshot);
+    const snap2_cmd = try parseCommand("snapshot-v2 /tmp/vm.snap2\n");
+    try std.testing.expectEqualStrings("/tmp/vm.snap2", snap2_cmd.snapshot_v2);
+    try std.testing.expectError(error.UnknownCommand, parseCommand("snapshot-v2   \n"));
     try std.testing.expectError(error.Empty, parseCommand("  \n"));
     try std.testing.expectError(error.InvalidNumber, parseCommand("inflate nope"));
     try std.testing.expectError(error.UnknownCommand, parseCommand("explode 99"));
