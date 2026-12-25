@@ -54,6 +54,7 @@ fn jump(code: u16, k: u32, jt: u8, jf: u8) SockFilter {
 pub const allowed_syscalls = [_]linux.SYS{
     .read,
     .write,
+    .open,
     .openat,
     .close,
     .lseek,

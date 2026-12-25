@@ -1054,7 +1054,7 @@ pub const MicroVm = struct {
 
     fn syncSerialIrq(self: *MicroVm) void {
         if (!self.has_irqchip) return;
-        if (self.serial.needsIrq()) {
+        if (self.serial.takeIrqEdge()) {
             self.vm.setIrqLine(serial_mod.COM1_IRQ, 1) catch {};
             self.vm.setIrqLine(serial_mod.COM1_IRQ, 0) catch {};
         }
