@@ -426,6 +426,10 @@ pub const MicroVm = struct {
                 .base_addr = mptable_mod.DEFAULT_MP_BASE,
                 .cpu_count = self.cpu_count,
             });
+            _ = try acpi_mod.writeAcpiTables(self.mem.bytes, .{
+                .base_addr = acpi_mod.DEFAULT_ACPI_BASE,
+                .cpu_count = self.cpu_count,
+            });
         }
 
         var sregs = try self.vcpu.getSregs();
@@ -457,11 +461,7 @@ pub const MicroVm = struct {
             .base_addr = acpi_mod.DEFAULT_ACPI_BASE,
             .cpu_count = self.cpu_count,
         });
-        const acpi_size = std.mem.alignForward(
-            u64,
-            acpi_layout.hpet_addr + @sizeOf(acpi_mod.HpetTable) - acpi_mod.DEFAULT_ACPI_BASE,
-            0x1000,
-        );
+        const acpi_size = std.mem.alignForward(u64, acpi_layout.total_size, 0x1000);
 
         const kernel_size = loaded.load_end - loaded.load_start;
         const report = limine_mod.patchRequests(
@@ -819,6 +819,18 @@ pub const MicroVm = struct {
                             _ => {},
                         }
                         self.syncSerialIrq();
+                    } else if (io.port == acpi_mod.PM1A_CNT_PORT and io.direction == .in) {
+                        // ACPI PM1a_CNT_BLK: report SCI_EN=0 / clean control register status.
+                        @memset(data, 0x00);
+                    } else if (io.port == acpi_mod.PM1A_CNT_PORT and io.direction == .out) {
+                        if (acpi_mod.isPowerOffWrite(io.port, data)) {
+                            const final_regs = try self.vcpu.getRegs();
+                            stats.exit_reason = .shutdown;
+                            stats.serial_bytes = self.serial.bytes_written;
+                            stats.final_rip = final_regs.rip;
+                            stats.final_rax = final_regs.rax;
+                            return stats;
+                        }
                     } else if (io.port == 0x64 and io.direction == .out and data.len > 0 and data[0] == 0xFE) {
                         // Keyboard controller reset pulse (used by `reboot=k`).
                         const final_regs = try self.vcpu.getRegs();
