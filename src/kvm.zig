@@ -77,10 +77,20 @@ pub const MpState = extern struct {
     mp_state: u32 = 0,
 };
 
+pub const MpStateValue = enum(u32) {
+    runnable = 0,
+    uninitialized = 1,
+    init_received = 2,
+    halted = 3,
+    sipi_received = 4,
+    _,
+};
+
 pub const Cap = enum(usize) {
     irqchip = 0,
     user_memory = 3,
     set_tss_addr = 4,
+    mp_state = 14,
     pit2 = 33,
     _,
 };
@@ -481,6 +491,16 @@ pub const Vcpu = struct {
     pub fn setCpuid2(self: Vcpu, buf: *const CpuidBuffer) KvmError!void {
         _ = try ioctlChecked(self.fd, ioctls.SET_CPUID2, @intFromPtr(buf));
     }
+
+    pub fn getMpState(self: Vcpu) KvmError!MpState {
+        var state: MpState = .{};
+        _ = try ioctlChecked(self.fd, ioctls.GET_MP_STATE, @intFromPtr(&state));
+        return state;
+    }
+
+    pub fn setMpState(self: Vcpu, state: MpState) KvmError!void {
+        _ = try ioctlChecked(self.fd, ioctls.SET_MP_STATE, @intFromPtr(&state));
+    }
 };
 
 // Compile-time + test ABI verification against host /usr/include/linux/kvm.h.
@@ -521,6 +541,7 @@ test "KVM struct sizes and offsets match host linux/kvm.h" {
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(MsrEntry));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(Msrs));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(IrqLevel));
+    try std.testing.expectEqual(@as(usize, 4), @sizeOf(MpState));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(CpuidBuffer, "entries"));
 
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(Run, "exit_reason"));
@@ -538,6 +559,15 @@ test "KVM struct sizes and offsets match host linux/kvm.h" {
     try std.testing.expectEqual(@as(usize, 248), @offsetOf(Sregs, "cr4"));
     try std.testing.expectEqual(@as(usize, 264), @offsetOf(Sregs, "efer"));
     try std.testing.expectEqual(@as(usize, 280), @offsetOf(Sregs, "interrupt_bitmap"));
+}
+
+test "KVM MP state constants match host linux/kvm.h" {
+    try std.testing.expectEqual(@as(u32, 0), @backingInt(MpStateValue.runnable));
+    try std.testing.expectEqual(@as(u32, 1), @backingInt(MpStateValue.uninitialized));
+    try std.testing.expectEqual(@as(u32, 2), @backingInt(MpStateValue.init_received));
+    try std.testing.expectEqual(@as(u32, 3), @backingInt(MpStateValue.halted));
+    try std.testing.expectEqual(@as(u32, 4), @backingInt(MpStateValue.sipi_received));
+    try std.testing.expectEqual(@as(usize, 14), @backingInt(Cap.mp_state));
 }
 
 test "checkSyscall maps EINTR to error.Interrupted" {

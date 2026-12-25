@@ -111,6 +111,70 @@ fn rxQueueCanAccept(q: *const virtio_queue.Queue, guest_mem: []const u8) bool {
     return avail_idx != q.next_avail;
 }
 
+fn topologyShift(count: u32) u32 {
+    if (count <= 1) return 0;
+    return 32 - @clz(count - 1);
+}
+
+/// Patches x86 CPUID topology leaves (`0x1`, `0xB`, `0x1F`) for a guest vCPU.
+/// Ensures both BSP (`vcpu_id = 0`) and APs (`vcpu_id = 1..cpu_count-1`) report
+/// consistent logical CPU counts, HTT flag, initial APIC ID, and x2APIC ID.
+pub fn patchCpuidTopology(entries: []kvm.CpuidEntry2, vcpu_id: u32, cpu_count: u32) void {
+    const capped_count: u32 = @max(@min(cpu_count, 255), 1);
+    const apic_id: u32 = vcpu_id & 0xFF;
+    const next_shift = topologyShift(capped_count);
+
+    for (entries) |*e| {
+        switch (e.function) {
+            0x1 => {
+                // EBX[31:24] = initial APIC ID, EBX[23:16] = logical processor count.
+                e.ebx = (e.ebx & 0x0000_FFFF) | (capped_count << 16) | (apic_id << 24);
+                // EDX[28] = HTT (must be set when cpu_count > 1 so guests read EBX[23:16]).
+                if (capped_count > 1) {
+                    e.edx |= (@as(u32, 1) << 28);
+                } else {
+                    e.edx &= ~(@as(u32, 1) << 28);
+                }
+            },
+            0xB, 0x1F => {
+                // EDX = x2APIC ID of the current logical processor on every subleaf.
+                e.edx = vcpu_id;
+                const level_type = (e.ecx >> 8) & 0xFF;
+                if (level_type == 1) {
+                    // SMT level: 1 thread per core.
+                    e.eax = 0;
+                    e.ebx = 1;
+                } else if (level_type >= 2) {
+                    // Core / higher level: report all guest logical CPUs.
+                    e.eax = next_shift;
+                    e.ebx = capped_count;
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+const SpinLock = struct {
+    state: u8 = 0,
+
+    fn lock(self: *SpinLock) void {
+        while (@cmpxchgWeak(u8, &self.state, 0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn unlock(self: *SpinLock) void {
+        @atomicStore(u8, &self.state, 0, .release);
+    }
+};
+
+const IoAction = enum {
+    none,
+    poweroff,
+    reset,
+};
+
 fn sigusr1Handler(_: linux.SIG) callconv(.c) void {}
 
 const StdoutSink = struct {
@@ -162,6 +226,7 @@ pub const MicroVm = struct {
     escape_state: termios_mod.EscapeState = .{},
     enable_jail: bool = false,
     cpu_count: u32 = 1,
+    io_lock: SpinLock = .{},
 
     pub fn init(mem_size_bytes: usize, enable_irqchip: bool) kvm.KvmError!MicroVm {
         const k = try kvm.Kvm.open();
@@ -190,12 +255,6 @@ pub const MicroVm = struct {
 
         const vcpu = try vm.createVcpu(0);
         errdefer vcpu.close();
-
-        // Populate guest CPUID from host-supported leaves.
-        var cpuid = kvm.CpuidBuffer.init(kvm.MAX_CPUID_ENTRIES);
-        if (k.getSupportedCpuid(&cpuid)) |_| {
-            vcpu.setCpuid2(&cpuid) catch {};
-        } else |_| {}
 
         var self: MicroVm = .{
             .kvm_handle = k,
@@ -706,12 +765,15 @@ pub const MicroVm = struct {
         const vcpu_tid = linux.gettid();
         self.io_state.reset(pid, vcpu_tid);
         const need_io_poller = self.interactive_serial or self.control != null or self.net.tap_fd != null;
+        const has_aps = self.has_irqchip and self.cpu_count > 1;
+        const need_sigusr1 = need_io_poller or has_aps;
 
         // Install a no-op SIGUSR1 handler (without SA_RESTART) so the host I/O poller
-        // can interrupt an idle `hlt` inside KVM_RUN immediately.
+        // can interrupt an idle `hlt` inside KVM_RUN immediately, and so runLoop exit
+        // can wake parked AP vCPU threads before joining them.
         var old_sigusr1: linux.Sigaction = undefined;
         var sigusr1_installed = false;
-        if (need_io_poller) {
+        if (need_sigusr1) {
             const act: linux.Sigaction = .{
                 .handler = .{ .handler = sigusr1Handler },
                 .mask = linux.sigemptyset(),
@@ -727,10 +789,23 @@ pub const MicroVm = struct {
             seccomp_mod.install() catch return error.IoctlFailed;
         }
 
+        // Apply guest CPUID topology for BSP (vcpu 0) now that cpu_count is finalized.
+        self.applyVcpuCpuid(self.vcpu, 0);
+
         // Spin up secondary AP vCPUs if --cpus > 1 (requires irqchip/LAPIC).
+        var ap_stop: bool = false;
+        var ap_tids: [15]linux.pid_t = @splat(0);
         var ap_threads: [15]?std.Thread = @splat(null);
         var ap_vcpus: [15]?kvm.Vcpu = @splat(null);
         defer {
+            @atomicStore(bool, &ap_stop, true, .seq_cst);
+            for (ap_vcpus, 0..) |maybe_v, i| {
+                if (maybe_v) |v| {
+                    @atomicStore(u8, &v.runState().immediate_exit, 1, .seq_cst);
+                    const tid = @atomicLoad(linux.pid_t, &ap_tids[i], .seq_cst);
+                    if (tid > 0) _ = linux.tgkill(pid, tid, .USR1);
+                }
+            }
             for (ap_threads) |maybe_t| {
                 if (maybe_t) |t| t.join();
             }
@@ -738,25 +813,30 @@ pub const MicroVm = struct {
                 if (maybe_v) |v| v.close();
             }
         }
-        if (self.has_irqchip and self.cpu_count > 1) {
+        if (has_aps) {
             const extra = @min(self.cpu_count - 1, 15);
             var idx: u32 = 0;
             while (idx < extra) : (idx += 1) {
                 const vcpu_id = idx + 1;
                 const ap = self.vm.createVcpu(vcpu_id) catch continue;
-                var cpuid = kvm.CpuidBuffer.init(kvm.MAX_CPUID_ENTRIES);
-                if (self.kvm_handle.getSupportedCpuid(&cpuid)) |nent| {
-                    var j: usize = 0;
-                    while (j < nent) : (j += 1) {
-                        if (cpuid.entries[j].function == 1) {
-                            // Patch initial APIC ID into EBX[31:24].
-                            cpuid.entries[j].ebx = (cpuid.entries[j].ebx & 0x00FF_FFFF) | (vcpu_id << 24);
-                        }
-                    }
-                    ap.setCpuid2(&cpuid) catch {};
-                } else |_| {}
+                self.applyVcpuCpuid(ap, vcpu_id);
+                // With KVM_CREATE_IRQCHIP, APs must start in KVM_MP_STATE_UNINITIALIZED (1)
+                // so KVM keeps them waiting for INIT/SIPI from the BSP instead of executing
+                // at reset vector 0xFFFF_FFF0.
+                ap.setMpState(.{ .mp_state = @backingInt(kvm.MpStateValue.uninitialized) }) catch |err| {
+                    std.debug.print(
+                        "[balloon] warning: setMpState(uninitialized) failed for vcpu {d}: {s}\n",
+                        .{ vcpu_id, @errorName(err) },
+                    );
+                    ap.close();
+                    continue;
+                };
                 ap_vcpus[idx] = ap;
-                ap_threads[idx] = std.Thread.spawn(.{}, apVcpuLoop, .{ self, ap }) catch null;
+                ap_threads[idx] = std.Thread.spawn(
+                    .{},
+                    apVcpuLoop,
+                    .{ self, ap, vcpu_id, &ap_stop, &ap_tids[idx] },
+                ) catch null;
             }
         }
 
@@ -780,11 +860,21 @@ pub const MicroVm = struct {
 
             const io_woke = iter == 0 or self.io_state.consumeReady();
             if (io_woke) {
-                if (self.interactive_serial) self.pollHostStdin();
-                if (self.control) |*ctrl| self.pollControl(ctrl);
+                if (self.interactive_serial) {
+                    self.io_lock.lock();
+                    self.pollHostStdin();
+                    self.io_lock.unlock();
+                }
+                if (self.control) |*ctrl| {
+                    self.io_lock.lock();
+                    self.pollControl(ctrl);
+                    self.io_lock.unlock();
+                }
             }
             if ((io_woke or (iter & 0xFF) == 0) and self.net.hasPendingRx()) {
+                self.io_lock.lock();
                 self.drainNetRx();
+                self.io_lock.unlock();
             }
             if (@atomicLoad(bool, &self.quit_requested, .acquire)) {
                 const final_regs = try self.vcpu.getRegs();
@@ -803,104 +893,26 @@ pub const MicroVm = struct {
 
             switch (run.exit_reason) {
                 .io => {
-                    stats.io_exits += 1;
-                    const io = run.exit.io;
-                    const data = self.vcpu.ioData(io);
-                    if (serial_mod.Serial.ownsPort(io.port)) {
-                        switch (io.direction) {
-                            .in => {
-                                self.serial.handleIn(io.port, data);
-                                if (@atomicLoad(bool, &self.io_state.stdin_paused, .acquire) and !self.serial.isRxFull()) {
-                                    @atomicStore(bool, &self.io_state.stdin_paused, false, .release);
-                                    @atomicStore(bool, &self.io_state.io_ready, true, .seq_cst);
-                                }
-                            },
-                            .out => self.serial.handleOut(io.port, data, &sink),
-                            _ => {},
-                        }
-                        self.syncSerialIrq();
-                    } else if (io.port == acpi_mod.PM1A_CNT_PORT and io.direction == .in) {
-                        // ACPI PM1a_CNT_BLK: report SCI_EN=0 / clean control register status.
-                        @memset(data, 0x00);
-                    } else if (io.port == acpi_mod.PM1A_CNT_PORT and io.direction == .out) {
-                        if (acpi_mod.isPowerOffWrite(io.port, data)) {
+                    switch (self.handleIoExit(self.vcpu, run.exit.io, &sink, &stats)) {
+                        .none => {},
+                        .poweroff => {
                             const final_regs = try self.vcpu.getRegs();
                             stats.exit_reason = .shutdown;
                             stats.serial_bytes = self.serial.bytes_written;
                             stats.final_rip = final_regs.rip;
                             stats.final_rax = final_regs.rax;
                             return stats;
-                        }
-                    } else if (io.port == 0x64 and io.direction == .out and data.len > 0 and data[0] == 0xFE) {
-                        // Keyboard controller reset pulse (used by `reboot=k`).
-                        const final_regs = try self.vcpu.getRegs();
-                        stats.serial_bytes = self.serial.bytes_written;
-                        stats.final_rip = final_regs.rip;
-                        stats.final_rax = final_regs.rax;
-                        return stats;
-                    } else if (io.port == 0x64 and io.direction == .in) {
-                        // i8042 status port: report empty output buffer so PS/2 drain loops exit immediately.
-                        @memset(data, 0x00);
-                    } else if (io.direction == .in) {
-                        @memset(data, 0xFF);
+                        },
+                        .reset => {
+                            const final_regs = try self.vcpu.getRegs();
+                            stats.serial_bytes = self.serial.bytes_written;
+                            stats.final_rip = final_regs.rip;
+                            stats.final_rax = final_regs.rax;
+                            return stats;
+                        },
                     }
                 },
-                .mmio => {
-                    stats.mmio_exits += 1;
-                    const mmio = &run.exit.mmio;
-                    const len: usize = @intCast(@min(mmio.len, 8));
-                    const slice = mmio.data[0..len];
-
-                    // Rebind device pointers so moving MicroVm by value is always safe.
-                    self.balloon_mmio.device = &self.balloon;
-                    self.blk_mmio.device = &self.blk;
-                    self.rng_mmio.device = &self.rng;
-                    self.net_mmio.device = &self.net;
-
-                    if (self.balloon_mmio.ownsAddr(mmio.phys_addr)) {
-                        if (mmio.is_write != 0) {
-                            self.balloon_mmio.write(mmio.phys_addr, slice, self.mem.bytes);
-                        } else {
-                            self.balloon_mmio.read(mmio.phys_addr, slice);
-                        }
-                        self.pulseIrq(BALLOON_IRQ, self.balloon_mmio.irqPending());
-                    } else if (self.blk_mmio.ownsAddr(mmio.phys_addr)) {
-                        if (mmio.is_write != 0) {
-                            self.blk_mmio.write(mmio.phys_addr, slice, self.mem.bytes);
-                        } else {
-                            self.blk_mmio.read(mmio.phys_addr, slice);
-                        }
-                        self.pulseIrq(BLK_IRQ, self.blk_mmio.irqPending());
-                    } else if (self.rng_mmio.ownsAddr(mmio.phys_addr)) {
-                        if (mmio.is_write != 0) {
-                            self.rng_mmio.write(mmio.phys_addr, slice, self.mem.bytes);
-                        } else {
-                            self.rng_mmio.read(mmio.phys_addr, slice);
-                        }
-                        self.pulseIrq(RNG_IRQ, self.rng_mmio.irqPending());
-                    } else if (self.net_mmio.ownsAddr(mmio.phys_addr)) {
-                        if (mmio.is_write != 0) {
-                            self.net_mmio.write(mmio.phys_addr, slice, self.mem.bytes);
-                            if (@atomicLoad(bool, &self.io_state.tap_paused, .acquire) and
-                                rxQueueCanAccept(&self.net_mmio.queues[virtio_net.NetDevice.QUEUE_RX], self.mem.bytes))
-                            {
-                                @atomicStore(bool, &self.io_state.tap_paused, false, .release);
-                                @atomicStore(bool, &self.io_state.io_ready, true, .seq_cst);
-                            }
-                        } else {
-                            self.net_mmio.read(mmio.phys_addr, slice);
-                        }
-                        self.pulseIrq(NET_IRQ, self.net_mmio.irqPending());
-                    } else if (self.hpet.ownsAddr(mmio.phys_addr)) {
-                        if (mmio.is_write != 0) {
-                            self.hpet.write(mmio.phys_addr, slice);
-                        } else {
-                            self.hpet.read(mmio.phys_addr, slice);
-                        }
-                    } else if (mmio.is_write == 0) {
-                        @memset(slice, 0);
-                    }
-                },
+                .mmio => self.handleMmioExit(&run.exit.mmio, &stats),
                 .hlt, .shutdown, .system_event => {
                     const final_regs = try self.vcpu.getRegs();
                     stats.serial_bytes = self.serial.bytes_written;
@@ -938,14 +950,170 @@ pub const MicroVm = struct {
         }
     }
 
-    fn apVcpuLoop(self: *MicroVm, ap: kvm.Vcpu) void {
-        while (!@atomicLoad(bool, &self.quit_requested, .acquire)) {
+    fn applyVcpuCpuid(self: *MicroVm, vcpu: kvm.Vcpu, vcpu_id: u32) void {
+        var cpuid = kvm.CpuidBuffer.init(kvm.MAX_CPUID_ENTRIES);
+        if (self.kvm_handle.getSupportedCpuid(&cpuid)) |nent| {
+            patchCpuidTopology(cpuid.entries[0..nent], vcpu_id, self.cpu_count);
+            vcpu.setCpuid2(&cpuid) catch {};
+        } else |_| {}
+    }
+
+    fn handleIoExit(
+        self: *MicroVm,
+        vcpu: kvm.Vcpu,
+        io: kvm.RunIo,
+        sink: *StdoutSink,
+        stats: ?*RunStats,
+    ) IoAction {
+        self.io_lock.lock();
+        defer self.io_lock.unlock();
+
+        if (stats) |s| s.io_exits += 1;
+        const data = vcpu.ioData(io);
+        if (serial_mod.Serial.ownsPort(io.port)) {
+            switch (io.direction) {
+                .in => {
+                    self.serial.handleIn(io.port, data);
+                    if (@atomicLoad(bool, &self.io_state.stdin_paused, .acquire) and !self.serial.isRxFull()) {
+                        @atomicStore(bool, &self.io_state.stdin_paused, false, .release);
+                        @atomicStore(bool, &self.io_state.io_ready, true, .seq_cst);
+                    }
+                },
+                .out => self.serial.handleOut(io.port, data, sink),
+                _ => {},
+            }
+            self.syncSerialIrq();
+        } else if (io.port == acpi_mod.PM1A_CNT_PORT and io.direction == .in) {
+            // ACPI PM1a_CNT_BLK: report SCI_EN=0 / clean control register status.
+            @memset(data, 0x00);
+        } else if (io.port == acpi_mod.PM1A_CNT_PORT and io.direction == .out) {
+            if (acpi_mod.isPowerOffWrite(io.port, data)) {
+                return .poweroff;
+            }
+        } else if (io.port == 0x64 and io.direction == .out and data.len > 0 and data[0] == 0xFE) {
+            // Keyboard controller reset pulse (used by `reboot=k`).
+            return .reset;
+        } else if (io.port == 0x64 and io.direction == .in) {
+            // i8042 status port: report empty output buffer so PS/2 drain loops exit immediately.
+            @memset(data, 0x00);
+        } else if (io.direction == .in) {
+            @memset(data, 0xFF);
+        }
+        return .none;
+    }
+
+    fn handleMmioExit(self: *MicroVm, mmio: *kvm.RunMmio, stats: ?*RunStats) void {
+        self.io_lock.lock();
+        defer self.io_lock.unlock();
+
+        if (stats) |s| s.mmio_exits += 1;
+        const len: usize = @intCast(@min(mmio.len, 8));
+        const slice = mmio.data[0..len];
+
+        // Rebind device pointers so moving MicroVm by value is always safe.
+        self.balloon_mmio.device = &self.balloon;
+        self.blk_mmio.device = &self.blk;
+        self.rng_mmio.device = &self.rng;
+        self.net_mmio.device = &self.net;
+
+        if (self.balloon_mmio.ownsAddr(mmio.phys_addr)) {
+            if (mmio.is_write != 0) {
+                self.balloon_mmio.write(mmio.phys_addr, slice, self.mem.bytes);
+            } else {
+                self.balloon_mmio.read(mmio.phys_addr, slice);
+            }
+            self.pulseIrq(BALLOON_IRQ, self.balloon_mmio.irqPending());
+        } else if (self.blk_mmio.ownsAddr(mmio.phys_addr)) {
+            if (mmio.is_write != 0) {
+                self.blk_mmio.write(mmio.phys_addr, slice, self.mem.bytes);
+            } else {
+                self.blk_mmio.read(mmio.phys_addr, slice);
+            }
+            self.pulseIrq(BLK_IRQ, self.blk_mmio.irqPending());
+        } else if (self.rng_mmio.ownsAddr(mmio.phys_addr)) {
+            if (mmio.is_write != 0) {
+                self.rng_mmio.write(mmio.phys_addr, slice, self.mem.bytes);
+            } else {
+                self.rng_mmio.read(mmio.phys_addr, slice);
+            }
+            self.pulseIrq(RNG_IRQ, self.rng_mmio.irqPending());
+        } else if (self.net_mmio.ownsAddr(mmio.phys_addr)) {
+            if (mmio.is_write != 0) {
+                self.net_mmio.write(mmio.phys_addr, slice, self.mem.bytes);
+                if (@atomicLoad(bool, &self.io_state.tap_paused, .acquire) and
+                    rxQueueCanAccept(&self.net_mmio.queues[virtio_net.NetDevice.QUEUE_RX], self.mem.bytes))
+                {
+                    @atomicStore(bool, &self.io_state.tap_paused, false, .release);
+                    @atomicStore(bool, &self.io_state.io_ready, true, .seq_cst);
+                }
+            } else {
+                self.net_mmio.read(mmio.phys_addr, slice);
+            }
+            self.pulseIrq(NET_IRQ, self.net_mmio.irqPending());
+        } else if (self.hpet.ownsAddr(mmio.phys_addr)) {
+            if (mmio.is_write != 0) {
+                self.hpet.write(mmio.phys_addr, slice);
+            } else {
+                self.hpet.read(mmio.phys_addr, slice);
+            }
+        } else if (mmio.is_write == 0) {
+            @memset(slice, 0);
+        }
+    }
+
+    fn apVcpuLoop(
+        self: *MicroVm,
+        ap: kvm.Vcpu,
+        vcpu_id: u32,
+        ap_stop: *bool,
+        tid_slot: *linux.pid_t,
+    ) void {
+        @atomicStore(linux.pid_t, tid_slot, linux.gettid(), .seq_cst);
+        var sink: StdoutSink = .{};
+
+        while (!@atomicLoad(bool, ap_stop, .seq_cst) and !@atomicLoad(bool, &self.quit_requested, .acquire)) {
             const run = ap.run() catch |err| switch (err) {
                 error.Interrupted => continue,
-                else => return,
+                else => {
+                    std.debug.print(
+                        "[balloon] vcpu {d} KVM_RUN failed: {s}\n",
+                        .{ vcpu_id, @errorName(err) },
+                    );
+                    return;
+                },
             };
             switch (run.exit_reason) {
-                .hlt, .shutdown, .system_event, .fail_entry, .internal_error => return,
+                .io => {
+                    switch (self.handleIoExit(ap, run.exit.io, &sink, null)) {
+                        .none => {},
+                        .poweroff, .reset => {
+                            @atomicStore(bool, &self.quit_requested, true, .seq_cst);
+                            self.io_state.requestWake(&self.vcpu.runState().immediate_exit);
+                            return;
+                        },
+                    }
+                },
+                .mmio => self.handleMmioExit(&run.exit.mmio, null),
+                .hlt => continue,
+                .fail_entry => {
+                    std.debug.print(
+                        "KVM_EXIT_FAIL_ENTRY: vcpu={d} hw_reason=0x{x} cpu={d}\n",
+                        .{
+                            vcpu_id,
+                            run.exit.fail_entry.hardware_entry_failure_reason,
+                            run.exit.fail_entry.cpu,
+                        },
+                    );
+                    return;
+                },
+                .internal_error => {
+                    std.debug.print(
+                        "KVM_EXIT_INTERNAL_ERROR: vcpu={d} suberror=0x{x}\n",
+                        .{ vcpu_id, run.exit.internal.suberror },
+                    );
+                    return;
+                },
+                .shutdown, .system_event => return,
                 else => {},
             }
         }
@@ -999,4 +1167,70 @@ test "rxQueueCanAccept checks ready state, bounds, and avail index" {
 
     q.avail_addr = 254;
     try std.testing.expect(!rxQueueCanAccept(&q, &mem));
+}
+
+test "patchCpuidTopology configures leaf 0x1, 0xB, and 0x1F for single and multi-vCPU" {
+    const base_entries = [_]kvm.CpuidEntry2{
+        .{ .function = 0x1, .ebx = 0x0720_0801, .edx = 0x178B_FBFF },
+        .{ .function = 0xB, .index = 0, .eax = 1, .ebx = 2, .ecx = 0x0100, .edx = 0x99 },
+        .{ .function = 0xB, .index = 1, .eax = 5, .ebx = 32, .ecx = 0x0201, .edx = 0x99 },
+        .{ .function = 0xB, .index = 2, .eax = 0, .ebx = 0, .ecx = 0x0002, .edx = 0x99 },
+        .{ .function = 0x1F, .index = 0, .eax = 1, .ebx = 2, .ecx = 0x0100, .edx = 0x77 },
+        .{ .function = 0x1F, .index = 1, .eax = 5, .ebx = 32, .ecx = 0x0201, .edx = 0x77 },
+        .{ .function = 0x1F, .index = 2, .eax = 0, .ebx = 0, .ecx = 0x0002, .edx = 0x77 },
+    };
+
+    // Single vCPU: HTT bit cleared, logical count = 1, APIC/x2APIC ID = 0.
+    var single = base_entries;
+    patchCpuidTopology(&single, 0, 1);
+    try std.testing.expectEqual(@as(u32, 0x0001_0801), single[0].ebx);
+    try std.testing.expectEqual(@as(u32, 0), single[0].edx & (1 << 28));
+    try std.testing.expectEqual(@as(u32, 0), single[1].eax);
+    try std.testing.expectEqual(@as(u32, 1), single[1].ebx);
+    try std.testing.expectEqual(@as(u32, 0), single[1].edx);
+    try std.testing.expectEqual(@as(u32, 0), single[2].eax);
+    try std.testing.expectEqual(@as(u32, 1), single[2].ebx);
+    try std.testing.expectEqual(@as(u32, 0), single[2].edx);
+    try std.testing.expectEqual(@as(u32, 0), single[3].edx);
+    try std.testing.expectEqual(@as(u32, 0), single[4].edx);
+    try std.testing.expectEqual(@as(u32, 0), single[5].edx);
+    try std.testing.expectEqual(@as(u32, 0), single[6].edx);
+
+    // 4 vCPUs: HTT set, logical count = 4, APIC/x2APIC IDs = 0..3, shift = 2.
+    var vcpu_id: u32 = 0;
+    while (vcpu_id < 4) : (vcpu_id += 1) {
+        var entries = base_entries;
+        entries[0].edx &= ~(@as(u32, 1) << 28); // ensure patch sets HTT
+        patchCpuidTopology(&entries, vcpu_id, 4);
+
+        try std.testing.expectEqual(@as(u32, (vcpu_id << 24) | (4 << 16) | 0x0801), entries[0].ebx);
+        try std.testing.expect(entries[0].edx & (1 << 28) != 0);
+
+        // Leaf 0xB SMT / Core / Invalid
+        try std.testing.expectEqual(@as(u32, 0), entries[1].eax);
+        try std.testing.expectEqual(@as(u32, 1), entries[1].ebx);
+        try std.testing.expectEqual(vcpu_id, entries[1].edx);
+        try std.testing.expectEqual(@as(u32, 2), entries[2].eax);
+        try std.testing.expectEqual(@as(u32, 4), entries[2].ebx);
+        try std.testing.expectEqual(vcpu_id, entries[2].edx);
+        try std.testing.expectEqual(@as(u32, 0), entries[3].eax);
+        try std.testing.expectEqual(@as(u32, 0), entries[3].ebx);
+        try std.testing.expectEqual(vcpu_id, entries[3].edx);
+
+        // Leaf 0x1F SMT / Core / Invalid
+        try std.testing.expectEqual(@as(u32, 0), entries[4].eax);
+        try std.testing.expectEqual(@as(u32, 1), entries[4].ebx);
+        try std.testing.expectEqual(vcpu_id, entries[4].edx);
+        try std.testing.expectEqual(@as(u32, 2), entries[5].eax);
+        try std.testing.expectEqual(@as(u32, 4), entries[5].ebx);
+        try std.testing.expectEqual(vcpu_id, entries[5].edx);
+        try std.testing.expectEqual(vcpu_id, entries[6].edx);
+    }
+
+    // Non-power-of-two count (3 CPUs) rounds shift up to 2.
+    try std.testing.expectEqual(@as(u32, 0), topologyShift(1));
+    try std.testing.expectEqual(@as(u32, 1), topologyShift(2));
+    try std.testing.expectEqual(@as(u32, 2), topologyShift(3));
+    try std.testing.expectEqual(@as(u32, 2), topologyShift(4));
+    try std.testing.expectEqual(@as(u32, 4), topologyShift(16));
 }
