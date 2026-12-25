@@ -22,6 +22,7 @@ CMDLINE="${DEFAULT_CMDLINE}"
 CPUS=""
 DISK=""
 DISK_RO=0
+TAP=""
 ENABLE_JAIL=0
 DO_FETCH=0
 
@@ -48,6 +49,7 @@ Options:
   --cpus <N>             Number of guest vCPUs (1..16)
   --disk <path>          Attach raw disk image as virtio-blk (0xd0001000, IRQ 6)
   --disk-ro              Mount --disk read-only
+  --tap <ifname>         Attach Linux TAP device as virtio-net (0xd0003000, IRQ 8)
   --jail                 Enable seccomp-bpf syscall allowlist before KVM_RUN
   -h, --help             Show this message
 
@@ -307,6 +309,11 @@ while (( $# > 0 )); do
             DISK_RO=1
             shift
             ;;
+        --tap)
+            [[ $# -ge 2 ]] || die "--tap requires a value"
+            TAP="$2"
+            shift 2
+            ;;
         --jail)
             ENABLE_JAIL=1
             shift
@@ -355,6 +362,9 @@ if [[ -n "$DISK" ]]; then
     if (( DISK_RO )); then
         ARGS+=(--disk-ro)
     fi
+fi
+if [[ -n "$TAP" ]]; then
+    ARGS+=(--tap "$TAP")
 fi
 if (( ENABLE_JAIL )); then
     ARGS+=(--jail)

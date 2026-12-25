@@ -60,6 +60,8 @@ pub const StatusSnapshot = struct {
     rng_bytes: u64,
     net_rx_packets: u64,
     net_tx_packets: u64,
+    net_rx_dropped: u64,
+    net_tx_dropped: u64,
     serial_tx: usize,
     serial_rx: usize,
 };
@@ -67,7 +69,7 @@ pub const StatusSnapshot = struct {
 pub fn formatStatusJson(buf: []u8, s: StatusSnapshot) ![]const u8 {
     return std.fmt.bufPrint(
         buf,
-        "{{\"mem_mib\":{d},\"balloon_target_pages\":{d},\"balloon_actual_pages\":{d},\"inflated_pages\":{d},\"deflated_pages\":{d},\"reclaim_calls\":{d},\"blk_requests\":{d},\"blk_bytes_read\":{d},\"blk_bytes_written\":{d},\"rng_bytes\":{d},\"net_rx_packets\":{d},\"net_tx_packets\":{d},\"serial_tx\":{d},\"serial_rx\":{d}}}\n",
+        "{{\"mem_mib\":{d},\"balloon_target_pages\":{d},\"balloon_actual_pages\":{d},\"inflated_pages\":{d},\"deflated_pages\":{d},\"reclaim_calls\":{d},\"blk_requests\":{d},\"blk_bytes_read\":{d},\"blk_bytes_written\":{d},\"rng_bytes\":{d},\"net_rx_packets\":{d},\"net_tx_packets\":{d},\"net_rx_dropped\":{d},\"net_tx_dropped\":{d},\"serial_tx\":{d},\"serial_rx\":{d}}}\n",
         .{
             s.mem_mib,
             s.balloon_target_pages,
@@ -81,6 +83,8 @@ pub fn formatStatusJson(buf: []u8, s: StatusSnapshot) ![]const u8 {
             s.rng_bytes,
             s.net_rx_packets,
             s.net_tx_packets,
+            s.net_rx_dropped,
+            s.net_tx_dropped,
             s.serial_tx,
             s.serial_rx,
         },
@@ -213,4 +217,28 @@ test "ControlServer handles live UNIX socket command round-trip" {
     const rn = linux.read(client_fd, &resp, resp.len);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rn));
     try std.testing.expectEqualStrings("{\"target_mib\":32}\n", resp[0..rn]);
+}
+
+test "formatStatusJson includes net drop counters" {
+    var buf: [512]u8 = undefined;
+    const json = try formatStatusJson(&buf, .{
+        .mem_mib = 64,
+        .balloon_target_pages = 0,
+        .balloon_actual_pages = 0,
+        .inflated_pages = 0,
+        .deflated_pages = 0,
+        .reclaim_calls = 0,
+        .blk_requests = 0,
+        .blk_bytes_read = 0,
+        .blk_bytes_written = 0,
+        .rng_bytes = 0,
+        .net_rx_packets = 10,
+        .net_tx_packets = 20,
+        .net_rx_dropped = 3,
+        .net_tx_dropped = 4,
+        .serial_tx = 5,
+        .serial_rx = 6,
+    });
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"net_rx_dropped\":3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"net_tx_dropped\":4") != null);
 }

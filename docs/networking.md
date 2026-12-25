@@ -31,7 +31,13 @@ sudo ./scripts/setup-net.sh status
 
 ## 2. Boot the Linux Demo with `--tap tap0`
 
-Launch `balloon` using the exact `virtio_mmio` cmdline from `scripts/demo-linux-balloon.sh` (which registers `virtio-net` at `4K@0xd0003000:8`):
+You can use the demo script directly:
+
+```bash
+./scripts/demo-linux-balloon.sh --tap tap0
+```
+
+Or launch `balloon` manually using the exact `virtio_mmio` cmdline from `scripts/demo-linux-balloon.sh` (which registers `virtio-net` at `4K@0xd0003000:8`). Pass `--mac <xx:xx:xx:xx:xx:xx>` to override the default guest MAC (`52:54:00:ba:11:01`):
 
 ```bash
 ./zig-out/bin/balloon \
@@ -40,6 +46,7 @@ Launch `balloon` using the exact `virtio_mmio` cmdline from `scripts/demo-linux-
   --memory 256 \
   --api-sock /tmp/balloon.sock \
   --tap tap0 \
+  --mac 52:54:00:ba:11:01 \
   --cmdline "console=ttyS0 reboot=k panic=1 pci=off virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:8"
 ```
 
@@ -67,7 +74,7 @@ nslookup example.com
 wget -qO- http://example.com | head -n 5
 ```
 
-From a second terminal on the host, verify `net_rx_packets` and `net_tx_packets` increment via `balloon ctl`:
+From a second terminal on the host, verify `net_rx_packets` and `net_tx_packets` increment (and `net_rx_dropped`/`net_tx_dropped` stay `0`) via `balloon ctl`:
 
 ```bash
 ./zig-out/bin/balloon ctl /tmp/balloon.sock status

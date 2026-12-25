@@ -7,6 +7,7 @@ const elf = @import("elf.zig");
 const linux_boot = @import("linux_boot.zig");
 const serial_mod = @import("serial.zig");
 const x86_64 = @import("x86_64.zig");
+const virtio_queue = @import("virtio/queue.zig");
 const virtio_mmio = @import("virtio/mmio.zig");
 const virtio_balloon = @import("virtio/balloon.zig");
 const virtio_blk = @import("virtio/blk.zig");
@@ -52,6 +53,8 @@ pub const IoWakeState = struct {
     io_stop: bool = false,
     stdin_eof: bool = false,
     stdin_paused: bool = false,
+    tap_closed: bool = false,
+    tap_paused: bool = false,
     pid: linux.pid_t = 0,
     vcpu_tid: linux.pid_t = 0,
 
@@ -60,6 +63,8 @@ pub const IoWakeState = struct {
         @atomicStore(bool, &self.io_stop, false, .seq_cst);
         @atomicStore(bool, &self.stdin_eof, false, .seq_cst);
         @atomicStore(bool, &self.stdin_paused, false, .seq_cst);
+        @atomicStore(bool, &self.tap_closed, false, .seq_cst);
+        @atomicStore(bool, &self.tap_paused, false, .seq_cst);
         @atomicStore(linux.pid_t, &self.pid, pid, .release);
         @atomicStore(linux.pid_t, &self.vcpu_tid, vcpu_tid, .release);
     }
@@ -93,6 +98,16 @@ fn classifyStdinRevents(revents: i16) PollerAction {
     if (revents & linux.POLL.IN != 0) return .wake;
     if (revents & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0) return .stdin_closed;
     return .none;
+}
+
+fn rxQueueCanAccept(q: *const virtio_queue.Queue, guest_mem: []const u8) bool {
+    if (!q.ready or q.size == 0) return false;
+    const addr = std.math.add(u64, q.avail_addr, 2) catch return false;
+    const end = std.math.add(u64, addr, 2) catch return false;
+    if (end > guest_mem.len) return false;
+    const off: usize = @intCast(addr);
+    const avail_idx = std.mem.readInt(u16, guest_mem[off..][0..2], .little);
+    return avail_idx != q.next_avail;
 }
 
 fn sigusr1Handler(_: linux.SIG) callconv(.c) void {}
@@ -216,6 +231,10 @@ pub const MicroVm = struct {
         self.net.tap_fd = fd;
     }
 
+    pub fn setMac(self: *MicroVm, mac: [6]u8) void {
+        self.net.mac = mac;
+    }
+
     pub fn saveSnapshot(self: *MicroVm, path: []const u8) (kvm.KvmError || snapshot_mod.SnapshotError)!void {
         const regs = try self.vcpu.getRegs();
         const sregs = try self.vcpu.getSregs();
@@ -281,6 +300,8 @@ pub const MicroVm = struct {
                     .rng_bytes = self.rng.bytes_served,
                     .net_rx_packets = self.net.rx_packets,
                     .net_tx_packets = self.net.tx_packets,
+                    .net_rx_dropped = self.net.rx_dropped,
+                    .net_tx_dropped = self.net.tx_dropped,
                     .serial_tx = self.serial.bytes_written,
                     .serial_rx = self.serial.bytes_read,
                 }) catch "";
@@ -575,8 +596,21 @@ pub const MicroVm = struct {
         }
     }
 
+    fn drainNetRx(self: *MicroVm) void {
+        self.net_mmio.device = &self.net;
+        const rxq = &self.net_mmio.queues[virtio_net.NetDevice.QUEUE_RX];
+        if (self.net.drainRx(rxq, self.mem.bytes)) {
+            self.net_mmio.interrupt_status |= virtio_mmio.INT_VRING;
+            self.pulseIrq(NET_IRQ, true);
+        }
+        if (self.net.tap_fd != null and !rxQueueCanAccept(rxq, self.mem.bytes)) {
+            @atomicStore(bool, &self.io_state.tap_paused, true, .release);
+        }
+    }
+
     fn ioPollerLoop(self: *MicroVm) void {
         const ctrl_fd: linux.fd_t = if (self.control) |ctrl| ctrl.fd else -1;
+        const tap_fd: linux.fd_t = self.net.tap_fd orelse -1;
         const watch_stdin = self.interactive_serial;
 
         while (!@atomicLoad(bool, &self.io_state.io_stop, .acquire)) {
@@ -589,6 +623,9 @@ pub const MicroVm = struct {
             const stdin_active = watch_stdin and
                 !@atomicLoad(bool, &self.io_state.stdin_eof, .acquire) and
                 !@atomicLoad(bool, &self.io_state.stdin_paused, .acquire);
+            const tap_active = tap_fd >= 0 and
+                !@atomicLoad(bool, &self.io_state.tap_closed, .acquire) and
+                !@atomicLoad(bool, &self.io_state.tap_paused, .acquire);
 
             var fds = [_]linux.pollfd{
                 .{
@@ -601,9 +638,14 @@ pub const MicroVm = struct {
                     .events = linux.POLL.IN,
                     .revents = 0,
                 },
+                .{
+                    .fd = if (tap_active) tap_fd else -1,
+                    .events = linux.POLL.IN,
+                    .revents = 0,
+                },
             };
 
-            if (fds[0].fd < 0 and fds[1].fd < 0) {
+            if (fds[0].fd < 0 and fds[1].fd < 0 and fds[2].fd < 0) {
                 _ = linux.poll(&fds, 0, 50);
                 continue;
             }
@@ -622,6 +664,13 @@ pub const MicroVm = struct {
             }
             if (fds[1].fd >= 0 and (fds[1].revents & linux.POLL.IN != 0)) {
                 should_wake = true;
+            }
+            if (fds[2].fd >= 0) {
+                switch (classifyStdinRevents(fds[2].revents)) {
+                    .wake => should_wake = true,
+                    .stdin_closed => @atomicStore(bool, &self.io_state.tap_closed, true, .release),
+                    .none => {},
+                }
             }
 
             if (should_wake) {
@@ -648,7 +697,7 @@ pub const MicroVm = struct {
         const pid = linux.getpid();
         const vcpu_tid = linux.gettid();
         self.io_state.reset(pid, vcpu_tid);
-        const need_io_poller = self.interactive_serial or self.control != null;
+        const need_io_poller = self.interactive_serial or self.control != null or self.net.tap_fd != null;
 
         // Install a no-op SIGUSR1 handler (without SA_RESTART) so the host I/O poller
         // can interrupt an idle `hlt` inside KVM_RUN immediately.
@@ -721,18 +770,13 @@ pub const MicroVm = struct {
             // is never lost (either io_ready is observed below or KVM_RUN sees immediate_exit=1 / EINTR).
             @atomicStore(u8, &self.vcpu.runState().immediate_exit, 0, .seq_cst);
 
-            if (iter == 0 or self.io_state.consumeReady()) {
+            const io_woke = iter == 0 or self.io_state.consumeReady();
+            if (io_woke) {
                 if (self.interactive_serial) self.pollHostStdin();
                 if (self.control) |*ctrl| self.pollControl(ctrl);
             }
-            if ((iter & 0xFF) == 0) {
-                if (self.net.tap_fd != null or self.net.lb_len > 0) {
-                    self.net_mmio.device = &self.net;
-                    if (self.net.drainRx(&self.net_mmio.queues[virtio_net.NetDevice.QUEUE_RX], self.mem.bytes)) {
-                        self.net_mmio.interrupt_status |= virtio_mmio.INT_VRING;
-                        self.pulseIrq(NET_IRQ, true);
-                    }
-                }
+            if ((io_woke or (iter & 0xFF) == 0) and self.net.hasPendingRx()) {
+                self.drainNetRx();
             }
             if (@atomicLoad(bool, &self.quit_requested, .acquire)) {
                 const final_regs = try self.vcpu.getRegs();
@@ -817,6 +861,12 @@ pub const MicroVm = struct {
                     } else if (self.net_mmio.ownsAddr(mmio.phys_addr)) {
                         if (mmio.is_write != 0) {
                             self.net_mmio.write(mmio.phys_addr, slice, self.mem.bytes);
+                            if (@atomicLoad(bool, &self.io_state.tap_paused, .acquire) and
+                                rxQueueCanAccept(&self.net_mmio.queues[virtio_net.NetDevice.QUEUE_RX], self.mem.bytes))
+                            {
+                                @atomicStore(bool, &self.io_state.tap_paused, false, .release);
+                                @atomicStore(bool, &self.io_state.io_ready, true, .seq_cst);
+                            }
                         } else {
                             self.net_mmio.read(mmio.phys_addr, slice);
                         }
@@ -905,4 +955,28 @@ test "classifyStdinRevents handles POLLIN, EOF/HUP, and combined flags" {
     try std.testing.expectEqual(PollerAction.stdin_closed, classifyStdinRevents(linux.POLL.ERR));
     try std.testing.expectEqual(PollerAction.stdin_closed, classifyStdinRevents(linux.POLL.NVAL));
     try std.testing.expectEqual(PollerAction.none, classifyStdinRevents(0));
+}
+
+test "IoWakeState reset clears tap pause and close flags" {
+    var state: IoWakeState = .{ .tap_closed = true, .tap_paused = true };
+    state.reset(0, 0);
+    try std.testing.expect(!state.tap_closed);
+    try std.testing.expect(!state.tap_paused);
+}
+
+test "rxQueueCanAccept checks ready state, bounds, and avail index" {
+    var mem: [256]u8 = @splat(0);
+    var q = virtio_queue.Queue.init(4);
+    q.size = 4;
+    q.avail_addr = 16;
+
+    try std.testing.expect(!rxQueueCanAccept(&q, &mem));
+    q.ready = true;
+    try std.testing.expect(!rxQueueCanAccept(&q, &mem));
+
+    std.mem.writeInt(u16, mem[18..20], 1, .little);
+    try std.testing.expect(rxQueueCanAccept(&q, &mem));
+
+    q.avail_addr = 254;
+    try std.testing.expect(!rxQueueCanAccept(&q, &mem));
 }

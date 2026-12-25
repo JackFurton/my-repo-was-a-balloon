@@ -179,6 +179,8 @@ test "ctl_client live round-trip against ControlServer for all commands" {
                         .rng_bytes = 0,
                         .net_rx_packets = 0,
                         .net_tx_packets = 0,
+                        .net_rx_dropped = 0,
+                        .net_tx_dropped = 0,
                         .serial_tx = 42,
                         .serial_rx = 7,
                     }) catch "";

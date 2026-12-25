@@ -6,6 +6,7 @@ const kvm = @import("kvm.zig");
 const vm_mod = @import("vm.zig");
 const snapshot_mod = @import("snapshot.zig");
 const ctl_client = @import("ctl_client.zig");
+const virtio_net = @import("virtio/net.zig");
 
 const DEFAULT_MEM_MIB: usize = 64;
 const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
@@ -39,6 +40,7 @@ fn printUsage() void {
         \\  --disk <path>        Attach a raw disk image as virtio-blk (0xd0001000, IRQ 6)
         \\  --disk-ro            Mount --disk read-only
         \\  --tap <ifname>       Attach a Linux TAP device as virtio-net (0xd0003000, IRQ 8)
+        \\  --mac <addr>         Set virtio-net guest MAC (xx:xx:xx:xx:xx:xx)
         \\  --cpus <N>           Number of guest vCPUs (1..16, default: 1)
         \\  --jail               Enable seccomp-bpf syscall allowlist before KVM_RUN
         \\  --save-snapshot <p>  Save VM snapshot on exit (BLNSNAP1 format)
@@ -149,6 +151,7 @@ pub fn main(init: std.process.Init) !void {
     var disk_path: ?[]const u8 = null;
     var disk_ro = false;
     var tap_name: ?[]const u8 = null;
+    var mac_addr: ?[6]u8 = null;
     var save_snap_path: ?[]const u8 = null;
     var load_snap_path: ?[]const u8 = null;
     var api_sock_path: ?[]const u8 = null;
@@ -207,6 +210,12 @@ pub fn main(init: std.process.Init) !void {
             disk_ro = true;
         } else if (std.mem.eql(u8, arg, "--tap")) {
             tap_name = nextArg(args, &i, "--tap");
+        } else if (std.mem.eql(u8, arg, "--mac")) {
+            const val = nextArg(args, &i, "--mac");
+            mac_addr = virtio_net.parseMac(val) orelse {
+                std.debug.print("error: invalid --mac value `{s}` (expected xx:xx:xx:xx:xx:xx)\n", .{val});
+                std.process.exit(1);
+            };
         } else if (std.mem.eql(u8, arg, "--save-snapshot")) {
             save_snap_path = nextArg(args, &i, "--save-snapshot");
         } else if (std.mem.eql(u8, arg, "--load-snapshot")) {
@@ -288,6 +297,10 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("error: failed to attach tap `{s}`: {s}\n", .{ t, @errorName(err) });
             std.process.exit(1);
         };
+    }
+
+    if (mac_addr) |mac| {
+        microvm.setMac(mac);
     }
 
     if (api_sock_path) |p| {
